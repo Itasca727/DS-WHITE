@@ -1,3 +1,4 @@
+import { PrivacyPanel } from './PrivacyPanel.js'
 import clsx from 'clsx'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
@@ -156,6 +157,7 @@ const SettingsContent = () => {
           ) : (
             <>
               <ApiKeyField editor={apiKeyEditor} />
+              <PrivacyPanel onChatImport={historyImport.select}/>
               <BalanceSetting />
               <ImportHistory historyImport={historyImport} disabled={historyBusy} />
               <ExportHistory disabled={historyBusy} />

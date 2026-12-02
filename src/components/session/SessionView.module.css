@@ -147,3 +147,5 @@
   align-items: center;
   width: 100%;
 }
+
+.cacheButton { display: inline-flex; align-items: center; gap: 5px; color: inherit; border: none; background: transparent; padding: 0; cursor: pointer; font: inherit; white-space: nowrap; }

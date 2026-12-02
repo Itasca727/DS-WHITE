@@ -202,13 +202,14 @@ const isUsableReply = (message: Message): message is AssistantMessage =>
   getReplyText(message) !== ''
 
 /** 有文件时用内容块数组：先文件后文本，文件按 Files API 的 file_id 引用 */
-const toUserParam = ({ content, files }: UserMessage): MessageParam => {
+const toUserParam = ({ content, files }: UserMessage, archive = ''): MessageParam => {
   const blocks = toFileBlocks(files)
   // 发不出去的图片留一句说明，模型才知道这里原本有图
   const skipped = files
     .filter((file) => file.unsupported)
     .map((file) => `[图片「${file.name}」格式不受支持，未发送]`)
-  const text = [...skipped, content].filter(Boolean).join('\n')
+  const original = [...skipped, content].filter(Boolean).join('\n')
+  const text = archive ? [original, archive].filter(Boolean).join('\n\n') : original
   return blocks.length === 0
     ? { role: 'user', content: text }
     : {
@@ -305,16 +306,21 @@ export const getContextRounds = (history: Message[]): [UserMessage, AssistantMes
  * 把会话转成请求的 messages：只保留「提问 + 有回答的回复」成对的轮次，最后接上本轮提问。
  * 失败或没有回答的轮次不进上下文。续写时末尾再带上本轮 assistant。
  */
+export type RequestArchive = { previous: (reply: AssistantMessage) => string; current: string; opening?:string }
+
 export const toRequestMessages = (
   history: Message[],
   question: UserMessage,
   prefix?: AssistantMessage,
   thinking = prefix?.thinking ?? false,
   latestReminder?: string,
-  excluded?: ReadonlySet<string>
+  excluded?: ReadonlySet<string>,
+  memory?: RequestArchive
 ): MessageParam[] => {
   const messages: MessageParam[] = []
   let previousReminder: string | undefined
+  let opening=memory?.opening ?? ''
+  const withOpening=(extra:string|undefined)=>{const text=[opening,extra].filter(Boolean).join('\n\n');opening='';return text}
   const appendReminder = (reminder: string | undefined) => {
     // 仅在当前分支首次出现或内容变化时插入快照；缺少快照的消息保持原有内容。
     if (reminder && reminder !== previousReminder) {
@@ -335,10 +341,10 @@ export const toRequestMessages = (
       continue
     }
     appendReminder(reply.latestReminder)
-    messages.push(toUserParam(user), toAssistantParam(reply))
+    messages.push(toUserParam(user, withOpening(memory?.previous(reply))), toAssistantParam(reply))
   }
   appendReminder(latestReminder)
-  messages.push(toUserParam(question))
+  messages.push(toUserParam(question, withOpening(memory?.current)))
   if (prefix?.prefix) {
     const assistant = toAssistantParam(prefix, true, thinking)
     // 没有非空白正文或有效思考时直接重发原问题，避免服务端拒绝空 Prefill。

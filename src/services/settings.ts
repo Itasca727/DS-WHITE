@@ -1,3 +1,4 @@
+import { protectedGet, protectedSet } from './privacyVault.js'
 import { create } from 'zustand'
 import type { TtsVoice } from './api/speech.js'
 import { normalizeLocation, type UserLocation } from './location.js'
@@ -108,7 +109,7 @@ const initialFontSize = (): FontSize => {
 }
 
 export const useSettings = create<Settings>(() => ({
-  apiKey: read(KEYS.apiKey),
+  apiKey: protectedGet(KEYS.apiKey),
   locale: initialLocale(),
   location: initialLocation(),
   themePreference: initialThemePreference(),
@@ -172,7 +173,7 @@ export const setAutoCollapseThinking = (autoCollapseThinking: boolean) => {
 }
 
 export const setApiKey = (apiKey: string | null) => {
-  write(KEYS.apiKey, apiKey)
+  protectedSet(KEYS.apiKey, apiKey)
   useSettings.setState({ apiKey })
 }
 

@@ -109,14 +109,19 @@ export const deleteRoundsFromSession = (
     .filter((block) => block !== null)
 
   const compactionHit = session.compaction?.msgIds.some((id) => removedUsers.has(id))
+  const targets = session.manualTargetIds?.map((id,i)=>({id,replyId:session.manualTargetReplyIds?.[i]})).filter(item=>!removedIds.has(item.id)&&!!item.replyId&&!removedIds.has(item.replyId))
 
   session = {
     ...session,
     contextExcluded: session.contextExcluded?.filter((id) => !removedUsers.has(id)),
-    ...(compress ? { contextCompress: Math.max(0, compress - compressRemoved) } : {}),
+    ...(targets ? { contextCompress: targets.length, safeManualRequested: targets.length>0, manualTargetIds:targets.map(t=>t.id), manualTargetReplyIds:targets.map(t=>t.replyId!), ...(targets.length===0?{manualCompaction:undefined}:{}) } : compress ? { contextCompress: Math.max(0, compress - compressRemoved) } : {}),
     ...(summaryBlocks ? { summaryBlocks } : {}),
     // 被压缩的轮次里有删掉的内容时，旧摘要作废；下次超出上限时按剩余对话重新整理
     ...(compactionHit ? { compaction: undefined } : {}),
+    compactionProtectedIds: session.compactionProtectedIds?.filter(id=>!removedIds.has(id)),
+    ...(session.manualCompaction?.msgIds.some(id=>removedIds.has(id)) || session.manualCompaction?.blocks?.some(b=>b.replyIds.some(id=>removedIds.has(id))) ? {manualCompaction:undefined} : {}),
+    // Explicit deletion must not leave a deleted conversation in a compression checkpoint.
+    compactionVersions: session.compactionVersions?.filter(v=>![v.auto,v.manual].some(c=>c?.msgIds.some(id=>removedIds.has(id))||c?.blocks?.some(b=>b.replyIds.some(id=>removedIds.has(id))))),
   }
   return { session, removedIds, fileIds }
 }

@@ -1,5 +1,6 @@
 import type { TranslationMessage } from '../../i18n/index.js'
 import type { ApiErrorKind } from '../api/client.js'
+import type { ArchiveSnapshot, InjectionMode, RetrievalMode, MemoryTier } from '../memoryLibrary.js'
 import type {
   ChatModel,
   MessageUsage,
@@ -85,6 +86,14 @@ export type AssistantMessage = MessageBranch & {
   search?: boolean
   /** 本轮请求的系统信息快照；各回答版本独立保存，续写沿用。历史消息中缺省的快照保持为空。 */
   latestReminder?: string
+  /** 本轮已发送的档案快照，随回答版本保存；不改变用户原文。 */
+  memoryArchive?: ArchiveSnapshot
+  /** V9 fixed-memory additions, preserved with this response version. */
+  memoryFixed?: {id:string;text:string;tier:MemoryTier;libraryId:string;scope:string}[]
+  /** 本轮实际组装的固定记忆及检索诊断；只保存在本地，不发送此记录。 */
+  memoryTrace?: { injection:InjectionMode; retrieval:RetrievalMode; fixed:{id:string;text:string;tier:string;scope?:string}[]; notes:string[]; calls:number; summaryChars:number }
+  /** 当时发送的被压缩原文片段，随回答版本固定。 */
+  compactionRecall?: CompactionRecallSnapshot[]
   /** 是否允许作为续写前缀；仍需满足回复状态与内容限制。 */
   prefix: boolean
   status: ReplyStatus
@@ -143,10 +152,29 @@ export type Session = {
   summaryOverride?: string
   /** 全局自动压缩：接近 1M 上限时由模型整理出的早期对话摘要。 */
   compaction?: Compaction
+  /** 手动安全压缩：仅用户明确确认后，下次发送才整理。 */
+  safeManualRequested?: boolean
+  manualTargetIds?: string[]
+  manualTargetReplyIds?: string[]
+  /** 默认开启：仅召回本会话中实际压缩的原文。 */
+  compactionRecallEnabled?: boolean
+  manualCompaction?: Compaction
+  /** 用户主动保护的原文轮次。 */
+  compactionProtectedIds?: string[]
+  /** 回退后仅暂停本会话的新自动压缩，已经恢复的摘要仍可使用。 */
+  compactionPaused?: boolean
+  compactionProfile?: CompactionProfile
+  compactionVersions?: CompactionVersion[]
 }
 
 /** 自动压缩的结果：msgIds 中的轮次不再原样发送，由 text 代替。 */
+export type CompactionRecallSnapshot = { userId: string; replyId: string; sourceMark: string; start: number; text: string }
+export type CompactionProfile = 'detail' | 'balanced'
+export type CompactionVersion = { createdAt: number; label: string; auto?: Compaction; manual?: Compaction }
+export type CompactionBlock = { text: string; msgIds: string[]; replyIds: string[]; sourceMarks: string[]; coveredTokens: number; createdAt: number }
 export type Compaction = {
+  /** V5 分批摘要，旧版本没有此字段，因此需要重新整理。 */
+  blocks?: CompactionBlock[]
   text: string
   /** 被这份摘要覆盖的用户消息 id（按时间顺序） */
   msgIds: string[]

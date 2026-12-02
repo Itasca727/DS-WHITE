@@ -6,7 +6,7 @@ import { memo, useEffect } from 'react'
 import { IconRefreshOutline16, IconWarningOutline16 } from '../base/icons.js'
 import { describeReply } from '../../services/chat/describe.js'
 import { canContinueReply } from '../../services/chat/reply.js'
-import { continueReply, regenerateReply, useChatStore } from '../../services/chat/store.js'
+import { continueReply, regenerateReply, useChatStore, savePersonaFromReply } from '../../services/chat/store.js'
 import { stopReadAloud } from '../../services/speech/readAloud.js'
 import type { AssistantMessage as AssistantMessageType } from '../../services/chat/types.js'
 import { openSettings } from '../settings/settingsDialogState.js'
@@ -150,12 +150,22 @@ export const AssistantMessage = memo(function AssistantMessage({
           </span>
         </div>
       ) : null}
+      {!streaming && message.memoryTrace && <details style={{fontSize:12,margin:'8px 0',overflowWrap:'anywhere'}}>
+        <summary>记忆调用 · {message.memoryTrace.fixed.length+(message.memoryArchive?.entries.length??0)+(message.compactionRecall?.length??0)} 条（本轮新增/固定）</summary>
+        <div style={{whiteSpace:'pre-wrap'}}>注入：{({standard:'标准',natural:'自然人格',pure:'纯净'})[message.memoryTrace.injection]}；检索：{message.memoryTrace.retrieval==='smart'?'官方 API 筛选':message.memoryTrace.retrieval==='all'?'尽量全量':'本地'}；额外筛选请求 {message.memoryTrace.calls} 次；压缩摘要 {message.memoryTrace.summaryChars} 字符。</div>
+        <small>以下是本轮组装请求的资料快照，不代表模型一定采用，也不含历史轮次重复回传的所有快照。失败的回答可能未成功送达服务端。</small>
+        {message.memoryTrace.notes.map((note,i)=><div key={i}>{note}</div>)}
+        {message.memoryTrace.fixed.map(item=><details key={item.id}><summary>{item.scope?item.scope+' · ':''}固定 · {item.tier==='core'?'核心人设':item.tier==='persona'?'人格原文':'重要记忆'}</summary><div style={{whiteSpace:'pre-wrap'}}>{item.text}</div></details>)}
+        {message.memoryArchive?.entries.map(item=><details key={item.id}><summary>{item.scope?item.scope+' · ':''}{item.tier==='persona'?'人格原文':'历史档案'} · {item.reason??'历史快照'}</summary><div style={{whiteSpace:'pre-wrap'}}>{item.text}</div></details>)}
+        {message.compactionRecall?.map(item=><details key={item.userId}><summary>压缩原文召回</summary><div style={{whiteSpace:'pre-wrap'}}>{item.text}</div></details>)}
+      </details>}
       {streaming ? null : (
         <div className={styles.bottom}>
           <BranchSwitcher versions={versions} disabled={busy} onSelect={onSelectVersion} />
           <div className={clsx(styles.actions, isLast && styles.alwaysShow)}>
             {copyText ? <CopyButton text={copyText} /> : null}
             {responseText && !refused && (message.status === 'done' || message.status === 'stopped') ? <IconButton icon={<span aria-hidden="true" style={{fontSize:18,lineHeight:1,color:favorited?'#d69b31':undefined}}>{favorited?'★':'☆'}</span>} tooltip={favorited?'取消收藏':'收藏回复'} tooltipPlacement="bottom" onClick={() => {try { const title=useChatStore.getState().sessions.find(s=>s.id===sessionId)?.title || '未命名对话'; showToast(toggleFavorite(sessionId,message.id,title,responseText)?'已收藏回复':'已取消收藏') } catch {showToast('收藏保存失败，请检查本机存储空间')} }} /> : null}
+            {responseText && !refused && (message.status==='done'||message.status==='stopped') ? <IconButton icon={<span aria-hidden="true" style={{fontSize:16}}>◇</span>} tooltip="保存原始问答为人格记忆" tooltipPlacement="bottom" onClick={()=>{if(window.confirm('保存此轮原始问答至本会话绑定库的人格原文层？启用后可能按需发送给官方 API。'))void savePersonaFromReply(sessionId,message.id).then(()=>showToast('人格原文已保存')).catch(e=>showToast(e instanceof Error?e.message:'保存失败'))}}/> : null}
             {responseText && !refused ? (
               <ReadAloudButton messageId={message.id} text={responseText} />
             ) : null}

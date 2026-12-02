@@ -1,3 +1,4 @@
+// WHITE V11 source upgrade
 import clsx from 'clsx'
 import { useEffect, useState } from 'react'
 import { useIsMobile, useNoPageBounce } from '../../app/viewport.js'
@@ -8,6 +9,9 @@ import { ChatInput } from '../chatInput/ChatInput.js'
 import { MessageList } from '../messages/MessageList.js'
 import { RoundSelectBar } from '../messages/RoundSelectBar.js'
 import { useRoundSelection } from '../messages/roundSelection.js'
+import { CacheDiagnosticsDialog } from './CacheDiagnosticsDialog.js'
+import { useCacheDiagnostics,cacheAlert } from '../../services/api/cacheDiagnostics.js'
+import { getVisibleMessages } from '../../services/chat/branches.js'
 import { CacheBadge, lastCacheRate } from './CacheBadge.js'
 import { ContextPanel } from './ContextPanel.js'
 import { FavoritesDialog } from './FavoritesDialog.js'
@@ -36,6 +40,12 @@ export const SessionView = ({
   const isMobile = useIsMobile()
   const title = session.title || t('untitledChat')
   const [contextOpen, setContextOpen] = useState(false)
+  const [cacheOpen, setCacheOpen] = useState(false)
+  const {records,enabled,autoCheck,threshold,minTokens}=useCacheDiagnostics()
+  const alert=enabled&&autoCheck?cacheAlert(records,session.id,threshold,minTokens):undefined
+  const lastReply=[...getVisibleMessages(session)].reverse().find(m=>m.role==='assistant'&&m.status==='done')
+  const lastRecord=lastReply?records.find(r=>r.kind==='chat'&&r.scope===session.id&&r.replyId===lastReply.id):undefined
+  const actualRate=lastRecord?(lastRecord.status==='complete'&&lastRecord.usage?.prompt_tokens?Math.floor(lastRecord.usage.prompt_cache_hit_tokens/lastRecord.usage.prompt_tokens*1000)/10:null):lastCacheRate(session)
   const [memoryOpen, setMemoryOpen] = useState(false)
   const [favoritesOpen, setFavoritesOpen] = useState(false)
   const inputRef = useNoPageBounce<HTMLDivElement>(isMobile)
@@ -71,13 +81,14 @@ export const SessionView = ({
                 <ChatInput sessionId={session.id} />
                 <div className={styles.inputFoot}>
                   <span className={styles.caveat}>{t('contentCaveat')}</span>
-                  <CacheBadge rate={lastCacheRate(session)} />
+                  <button type="button" className={styles.cacheButton} onClick={() => setCacheOpen(true)} aria-label="打开缓存诊断"><CacheBadge rate={actualRate} /><span>{alert?'⚠ 缓存诊断':'诊断'}</span></button>
                 </div>
               </div>
             )}
           </div>
         }
       />
+      {cacheOpen && <CacheDiagnosticsDialog sessionId={session.id} onClose={() => setCacheOpen(false)} />}
       {contextOpen && (
         <ContextPanel session={session} onClose={() => setContextOpen(false)} onMemory={() => { setContextOpen(false); setMemoryOpen(true) }} onFavorites={() => { setContextOpen(false); setFavoritesOpen(true) }} />
       )}

@@ -1,12 +1,21 @@
+// WHITE V11 source upgrade
 import clsx from "clsx";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { ContextAccountingPanel } from "./ContextAccountingPanel.js";
+import { useMemoryLibrary,memoryPreference } from "../../services/memoryLibrary.js";
 import { useExitGhost } from "../../utils/exitGhost.js";
 import { useTranslate } from "../../i18n/index.js";
 import { getVisibleMessages } from "../../services/chat/branches.js";
-import { buildSummary, estimateTokens } from "../../services/chat/context.js";
+import { estimateTokens } from "../../services/chat/context.js";
 import { getContextRounds, getReplyText } from "../../services/chat/reply.js";
 import {
   setContextCompress,
+  setCompactionProtected,
+  setCompactionRecallEnabled,
+  setCompactionProfile,
+  setCompactionPaused,
+  restoreCompression,
+  useChatStore,
   setContextExcluded,
   setContextExcludedExact,
   setContextExcludedMany,
@@ -16,7 +25,7 @@ import type {
   Session,
   UserMessage,
 } from "../../services/chat/types.js";
-import { validCompaction } from "../../services/chat/compaction.js";
+import { validCompaction, validManualCompaction, withoutCompacted, canCompactRound, compactionProfile, getKeepTokens } from "../../services/chat/compaction.js";
 import { setAutoCompact, useSettings } from "../../services/settings.js";
 import { Button } from "../base/Button.js";
 import { Modal } from "../base/Modal.js";
@@ -70,7 +79,7 @@ const QUICK_COUNTS = [50, 100, 500, 800, 1000];
 /** 「最近 N 轮」的快捷范围，从大到小 */
 const RECENT_COUNTS = [20, 10, 5];
 /** 上下文窗口上限（DeepSeek 1M） */
-const WINDOW = 1_000_000;
+
 
 /** token 数加千分位，好读 */
 const fmt = (value: number) => Math.round(value).toLocaleString("en-US");
@@ -116,19 +125,37 @@ export const ContextPanel = ({
     [session.contextExcluded],
   );
   const compress = session.contextCompress ?? 0;
+  const busy = useChatStore(state => Boolean(state.streaming[session.id]));
+  const [targetCount,setTargetCount] = useState(compress);
+  const [showSummaries,setShowSummaries] = useState(false);
+  const [restoring,setRestoring] = useState(false);
+  const [restoreError,setRestoreError] = useState('');
+  const [showVersions,setShowVersions] = useState(false);
+  const profile=compactionProfile(session);
+  const versions=session.compactionVersions ?? [];
+  const restore=async (action:Parameters<typeof restoreCompression>[1],prompt:string)=>{
+    if(!window.confirm(prompt+' 此操作仅改变压缩状态，不删除聊天记录、记忆库或收藏。将暂停本会话的新自动压缩；缓存可能重建。'))return;
+    setRestoring(true);setRestoreError('');
+    try { await restoreCompression(session.id,action);setTyped(null);setTargetCount(0); }
+    catch(error){setRestoreError(error instanceof Error?error.message:String(error))}
+    finally{setRestoring(false)}
+  };
+  const protectedIds = useMemo(()=>new Set(session.compactionProtectedIds ?? []),[session.compactionProtectedIds]);
   const autoCompact = useSettings((state) => state.autoCompact);
+  const pure=useMemoryLibrary(data=>memoryPreference(data,session.id).injection==='pure');
   const compaction = useMemo(
     () =>
-      autoCompact
+      autoCompact&&!pure
         ? validCompaction(session, getVisibleMessages(session))
         : undefined,
-    [session, autoCompact],
+    [session, autoCompact,pure],
   );
   const compactedIds = useMemo(
     () => new Set(compaction?.msgIds ?? []),
     [compaction],
   );
   // 输入框里的文字：允许暂时为空，失焦后回到实际值
+  const manual = useMemo(()=>pure?undefined:validManualCompaction(session,withoutCompacted(getVisibleMessages(session),compaction)),[session,compaction,pure]);
   const [typed, setTyped] = useState<string | null>(null);
   const [showHelp, setShowHelp] = useState(false);
   /** 打开自动压缩前先确认：它是全局设置，对所有对话生效 */
@@ -181,27 +208,24 @@ export const ContextPanel = ({
   const stats = useMemo(() => {
     const included = rounds.filter(([user]) => !excluded.has(user.id));
     const live = included.filter(([user]) => !compactedIds.has(user.id));
-    const manual = live.slice(0, compress);
-    const before = manual.reduce((sum, round) => sum + roundTokens(round), 0);
-    const summary = manual.length ? buildSummary(manual) : "";
-    const after = summary ? estimateTokens(`【早期对话摘要】\n${summary}`) : 0;
+    const selected = live.filter(([user])=>manual?.msgIds.includes(user.id));
+    const before = selected.reduce((sum, round) => sum + roundTokens(round), 0);
+    const after = manual ? estimateTokens(manual.text) : 0;
     const liveTotal = live.reduce((sum, round) => sum + roundTokens(round), 0);
     const memory = compaction ? estimateTokens(compaction.text) : 0;
     return {
       includedCount: included.length,
-      manualCount: manual.length,
-      manualIds: new Set(manual.map(([user]) => user.id)),
+      manualCount: selected.length,
+      manualIds: new Set(selected.map(([user]) => user.id)),
       compactedIncluded: included.filter(([user]) => compactedIds.has(user.id))
         .length,
       before,
       after,
       sent: liveTotal - before + after + memory,
     };
-  }, [rounds, excluded, compactedIds, compress, compaction]);
-  const { before, after, sent, manualIds } = stats;
-  const ratio = sent / WINDOW;
-  const level = ratio > 0.9 ? "danger" : ratio > 0.7 ? "warn" : "normal";
-  const compressedCount = stats.manualCount + stats.compactedIncluded;
+  }, [rounds, excluded, compactedIds, manual, compaction]);
+  const selectionPreview = useMemo(()=>rounds.filter(r=>!excluded.has(r[0].id)&&!compactedIds.has(r[0].id)&&canCompactRound(r,session)).slice(0,targetCount),[rounds,excluded,compactedIds,session,targetCount]);
+  const { before, after, manualIds } = stats;
 
   // 当前勾选正好是「全部」或「最近 N 轮」时，分段控件高亮对应项
   const activeRange = useMemo(() => {
@@ -226,7 +250,7 @@ export const ContextPanel = ({
 
   const applyCompress = (value: number) => {
     const next = Math.max(0, Math.min(rounds.length, Math.floor(value) || 0));
-    setContextCompress(session.id, next);
+    setTargetCount(next);
   };
 
   const toggleAuto = () => {
@@ -276,7 +300,7 @@ export const ContextPanel = ({
     })),
   ];
 
-  const shownCount = typed ?? String(compress);
+  const shownCount = typed ?? String(targetCount);
 
   return (
     <>
@@ -350,41 +374,7 @@ export const ContextPanel = ({
             </div>
           ) : null}
 
-          {/* 用量：这次大概要发多少 */}
-          <section className={styles.card}>
-            <div className={styles.label}>{t("contextEstimateLabel")}</div>
-            <div className={styles.big}>
-              <span className={styles.bigNumber}>{fmt(sent)}</span>
-              <span className={styles.bigUnit}>tokens</span>
-            </div>
-            <div className={styles.meter}>
-              <div
-                className={clsx(styles.meterFill, styles[`meter_${level}`])}
-                style={{
-                  width: `${Math.max(1.5, Math.min(100, ratio * 100)).toFixed(1)}%`,
-                }}
-              />
-            </div>
-            <div className={styles.meterLegend}>
-              <span>
-                {t("contextUsage", { percent: (ratio * 100).toFixed(1) })}
-              </span>
-              <span>{t("contextLimit")}</span>
-            </div>
-            <div className={styles.tags}>
-              <span className={styles.tag}>
-                {t("contextIncludedChip", { count: stats.includedCount })}
-              </span>
-              <span className={clsx(styles.tag, styles.tagAccent)}>
-                {t("contextCompressedChip", { count: compressedCount })}
-              </span>
-              <span className={styles.tag}>
-                {t("contextExcludedChip", {
-                  count: rounds.length - stats.includedCount,
-                })}
-              </span>
-            </div>
-          </section>
+          <ContextAccountingPanel session={session} />
 
           {/* 压缩早期对话 */}
           <section className={styles.card}>
@@ -402,7 +392,7 @@ export const ContextPanel = ({
                   aria-label={t("contextCompressLess")}
                   onClick={() => {
                     setTyped(null);
-                    applyCompress(compress - 1);
+                    applyCompress(targetCount - 1);
                   }}
                 >
                   −
@@ -432,7 +422,7 @@ export const ContextPanel = ({
                   aria-label={t("contextCompressMore")}
                   onClick={() => {
                     setTyped(null);
-                    applyCompress(compress + 1);
+                    applyCompress(targetCount + 1);
                   }}
                 >
                   +
@@ -447,7 +437,7 @@ export const ContextPanel = ({
                 <button
                   key={count}
                   type="button"
-                  className={clsx(compress === count && styles.quickOn)}
+                  className={clsx(targetCount === count && styles.quickOn)}
                   onClick={() => {
                     setTyped(null);
                     applyCompress(count);
@@ -456,6 +446,51 @@ export const ContextPanel = ({
                   {count}
                 </button>
               ))}
+            </div>
+            <label className={styles.stackNote}>压缩保真度 <select value={profile} disabled={busy||restoring} onChange={e=>setCompactionProfile(session.id,e.target.value==='balanced'?'balanced':'detail')}>
+              <option value="detail">细节优先（默认）</option><option value="balanced">均衡节省</option>
+            </select></label>
+            <p className={styles.stackNote}>{profile==='detail'?'每批最多 6 轮、约 12 KB；期望保留约 35%～60% 原文文字量，逐来源校验，长片段低于 25% 将拒绝或拆批。':'每批最多 12 轮、约 21 KB；期望保留约 20%～40% 原文文字量，长片段低于 12% 将拒绝或拆批。'} 自动压缩近期原文保留目标约 {fmt(getKeepTokens(session))} 估算 tokens。只影响新摘要；不是语义保留率保证。</p>
+            <p className={styles.stackNote}>本次选择预计 {selectionPreview.length} 轮，约 {fmt(selectionPreview.reduce((n,r)=>n+roundTokens(r),0))} tokens 原文；实际节省量在成功后显示。</p>
+            <p className={styles.stackNote}>手动压缩不再直接截取。选择轮数后确认，下次发送时分批调用 AI（额外计费）。全部完成并保存后才替换请求原文；失败不压缩。已保护、附件和工具轮次跳过。</p>
+            <div className={styles.quick}>
+              <button type="button" disabled={busy || restoring || !selectionPreview.length} onClick={()=>{if(window.confirm(`确认下次发送时对最早 ${targetCount} 个可压缩轮次进行 AI 分批整理？会产生额外 API 费用。原文仍保留在本机聊天记录，不会因压缩而删除。`))setContextCompress(session.id,targetCount)}}>确认分批压缩</button>
+              <button type="button" disabled={busy||restoring} onClick={()=>{setTargetCount(0);setTyped(null);setContextCompress(session.id,0)}}>撤销手动压缩</button>
+            </div>
+            {session.safeManualRequested && compress>0 && !manual ? <p className={styles.stackNote}>待整理或摘要失效：已指定 {compress} 轮（下次发送时整理仍符合条件的轮次；未完成摘要不会替换原文）。</p>:null}
+            {!session.safeManualRequested && compress>0 ? <p className={styles.stackNote}>检测到旧版手动压缩设置，已暂停使用粗略摘要；请重新确认。</p>:null}
+            {session.compaction && !compaction && autoCompact ? <p className={styles.stackNote}>旧版或失效的自动摘要未使用，原文恢复参与请求。</p>:null}
+            {(compaction || manual) ? <div className={styles.resultText}>
+              <p className={styles.stackNote}>已保存 {((compaction?.blocks?.length ?? 0)+(manual?.blocks?.length ?? 0))} 个独立摘要块，覆盖 {((compaction?.msgIds.length ?? 0)+(manual?.msgIds.length ?? 0))} 轮。自动压缩估算：{fmt(rounds.filter(([u])=>compactedIds.has(u.id)).reduce((n,r)=>n+roundTokens(r),0))} → {fmt(estimateTokens(compaction?.text ?? ''))} tokens。</p>
+              <button type="button" onClick={()=>setShowSummaries(!showSummaries)}>{showSummaries?'收起':'查看'}压缩摘要全文</button>
+              {showSummaries ? <div>
+                {(['auto','manual'] as const).map(kind=>{
+                  const saved=kind==='auto'?session.compaction:session.manualCompaction;
+                  const active=kind==='auto'?compaction:manual;
+                  return (saved?.blocks ?? []).map((block,index)=>active?.blocks?.includes(block)?<details key={`${kind}-${index}`} style={{margin:'8px 0'}}>
+                    <summary>{kind==='auto'?'自动':'手动'}摘要块 {index+1} · {block.msgIds.length} 轮 · {fmt(rounds.filter(([u])=>block.msgIds.includes(u.id)).reduce((n,r)=>n+roundTokens(r),0))} → {fmt(estimateTokens(block.text))} 估算 tokens</summary>
+                    <pre style={{whiteSpace:'pre-wrap',wordBreak:'break-word',maxHeight:300,overflow:'auto'}}>{block.text}</pre>
+                    <button type="button" disabled={busy||restoring} onClick={()=>void restore({kind:'block',source:kind,index},'恢复这个摘要块对应的原文，保留其余有效摘要？')}>仅恢复这块原文</button>
+                  </details>:null)
+                })}
+              </div>:null}
+            </div>:null}
+            <div className={styles.resultText}>
+              <strong>压缩回退与版本记录</strong>
+              <p className={styles.stackNote}>每次成功压缩前保存状态，最多保留最近 5 个回退点。恢复时按当前分支重新校验，不恢复已经删除、排除或修改的旧内容。回退后暂停本会话新自动压缩。</p>
+              <div className={styles.quick}>
+                <button type="button" disabled={busy||restoring||!versions.length} onClick={()=>void restore({kind:'version',index:versions.length-1},'回到上一次压缩前？')}>回退上一次</button>
+                <button type="button" disabled={busy||restoring||!(session.compaction||session.manualCompaction||session.safeManualRequested||session.contextCompress)} onClick={()=>void restore({kind:'all'},'恢复全部已压缩原文，并取消待执行的手动压缩？如果超过 API 上限，需重新选择适当范围。')}>恢复全部原文</button>
+                <button type="button" onClick={()=>setShowVersions(v=>!v)}>{showVersions?'收起':'查看'}回退记录 ({versions.length})</button>
+              </div>
+              {showVersions?versions.map((version,index)=>({version,index})).reverse().map(({version,index})=><div key={`${version.createdAt}-${index}`} className={styles.stackNote}>
+                <div>{new Date(version.createdAt).toLocaleString()} · {version.label} · 已压缩 {(version.auto?.msgIds.length??0)+(version.manual?.msgIds.length??0)} 轮</div>
+                <button type="button" disabled={busy||restoring} onClick={()=>void restore({kind:'version',index},'回退到这个状态？此后的回退点将移除。')}>回退到此版本</button>
+              </div>):null}
+              {restoring?<p role="status">正在保存回退状态…</p>:null}
+              {restoreError?<p role="alert">{restoreError}</p>:null}
+              <label className={styles.stackNote}><input type="checkbox" checked={session.compactionPaused===true} disabled={busy||restoring} onChange={e=>setCompactionPaused(session.id,e.target.checked)}/> 暂停本会话新的自动压缩</label>
+              <p className={styles.stackNote}>{session.compactionPaused?'已暂停。现有有效摘要仍可使用；不会自动重新压缩恢复的原文。':'是否自动压缩仍受全局开关控制。'} 恢复不改变手动排除范围；若历史超出窗口，发送可能失败。若全局自动压缩关闭，自动摘要不会参与请求。</p>
             </div>
             {stats.manualCount > 0 ? (
               <div className={styles.result} aria-live="polite">
@@ -475,13 +510,15 @@ export const ContextPanel = ({
                   className={styles.resultClear}
                   onClick={() => {
                     setTyped(null);
-                    applyCompress(0);
+                    setTargetCount(0);
+                    setContextCompress(session.id,0);
                   }}
                 >
                   {t("contextCompressClear")}
                 </button>
               </div>
             ) : null}
+            <label className={styles.stackNote}><input type="checkbox" checked={session.compactionRecallEnabled!==false} disabled={busy} onChange={e=>setCompactionRecallEnabled(session.id,e.target.checked)}/> 召回已压缩原文（本地检索，每轮最多 9600 字符，不额外调用 API）</label>
             <div className={styles.divider} />
             <div className={styles.autoRow}>
               <div className={styles.autoText}>
@@ -504,7 +541,7 @@ export const ContextPanel = ({
             {/* 两种压缩同时开着时，说明它们怎么叠加 */}
             {autoCompact && compress > 0 ? (
               <p className={styles.stackNote}>
-                {t("contextStackNote", { count: compress })}
+                自动和手动压缩使用独立摘要；不会重复压缩已经整理的轮次。
               </p>
             ) : null}
           </section>
@@ -570,6 +607,8 @@ export const ContextPanel = ({
                       }
                       answer={replyInfo(reply).text || "…"}
                       tokens={fmt(roundTokens([user, reply]))}
+                      protectedRound={protectedIds.has(user.id)}
+                      busy={busy}
                       tag={
                         compactedIds.has(user.id)
                           ? t("contextCompactedTag")
@@ -633,6 +672,8 @@ const RoundRow = memo(function RoundRow({
   answer,
   tokens,
   tag,
+  protectedRound,
+  busy,
 }: {
   sessionId: string;
   id: string;
@@ -642,9 +683,12 @@ const RoundRow = memo(function RoundRow({
   answer: string;
   tokens: string;
   tag: string;
+  protectedRound: boolean;
+  busy: boolean;
 }) {
   return (
-    <label data-round={id} className={clsx(styles.row, !on && styles.off)}>
+    <div data-round={id} className={clsx(styles.row, !on && styles.off)}>
+      <label className={styles.roundSelect} aria-label={`纳入第 ${index} 轮`}>
       <input
         type="checkbox"
         className={styles.checkInput}
@@ -664,17 +708,18 @@ const RoundRow = memo(function RoundRow({
           />
         </svg>
       </span>
+      </label>
       <span className={styles.body}>
         <span className={styles.line}>
           <span className={styles.index}>{index}</span>
           <span className={styles.user}>{question}</span>
         </span>
-        <span className={styles.reply}>{answer}</span>
+        <span className={styles.reply}>{tag ? `[${tag}] ` : ""}{answer}</span>
       </span>
       <span className={styles.side}>
         <span className={styles.tokens}>{tokens}</span>
-        {tag ? <span className={styles.compactTag}>{tag}</span> : null}
+        <button className={styles.protectButton} type="button" disabled={busy} aria-pressed={protectedRound} onClick={event=>{event.preventDefault();event.stopPropagation();setCompactionProtected(sessionId,id,!protectedRound)}}>{protectedRound?'已保护':'保护原文'}</button>
       </span>
-    </label>
+    </div>
   );
 });

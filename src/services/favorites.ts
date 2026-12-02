@@ -1,11 +1,12 @@
+import { protectedGet, protectedSet } from './privacyVault.js'
 import { create } from 'zustand'
 export type Favorite = { sessionId: string; messageId: string; title: string; text: string; savedAt: number }
 const KEY = 'white:reply-favorites:v3'
 const load = (): Favorite[] => {
-  try { const items = JSON.parse(localStorage.getItem(KEY) || '[]'); return Array.isArray(items) ? items.filter((x: Favorite) => x && typeof x.sessionId === 'string' && typeof x.messageId === 'string' && typeof x.title === 'string' && typeof x.text === 'string' && Number.isFinite(x.savedAt)) : [] } catch { return [] }
+  try { const items = JSON.parse(protectedGet(KEY) || '[]'); return Array.isArray(items) ? items.filter((x: Favorite) => x && typeof x.sessionId === 'string' && typeof x.messageId === 'string' && typeof x.title === 'string' && typeof x.text === 'string' && Number.isFinite(x.savedAt)) : [] } catch { return [] }
 }
 export const useFavorites = create<{ items: Favorite[] }>(() => ({ items: load() }))
-const commit = (items: Favorite[]) => { localStorage.setItem(KEY, JSON.stringify(items)); useFavorites.setState({ items }) }
+const commit = (items: Favorite[]) => { protectedSet(KEY, JSON.stringify(items)); useFavorites.setState({ items }) }
 export const removeFavorite = (sessionId: string, messageId: string) => commit(useFavorites.getState().items.filter(x => x.sessionId !== sessionId || x.messageId !== messageId))
 export const toggleFavorite = (sessionId: string, messageId: string, title: string, text: string) => {
   const items = useFavorites.getState().items

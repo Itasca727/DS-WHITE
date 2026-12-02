@@ -702,3 +702,7 @@
     width: 100%;
   }
 }
+
+.roundSelect { display: flex; flex-shrink: 0; cursor: pointer; }
+.protectButton { border: 1px solid var(--ctx-line); border-radius: 5px; background: transparent; color: var(--ctx-ink); font-size: 11px; line-height: 17px; padding: 0 4px; cursor:pointer; }
+.protectButton[aria-pressed="true"] { background: var(--ctx-soft); }

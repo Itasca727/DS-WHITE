@@ -1,4 +1,8 @@
+// WHITE V11 source upgrade
 import { create } from 'zustand'
+import { buildAccountedRequest,previewContextRequest,compressedSourceStats } from './contextPreview.js'
+import { measureRequest,calibrate } from '../api/requestBudget.js'
+import { useCacheDiagnostics } from '../api/cacheDiagnostics.js'
 import { createId } from '../../utils/id.js'
 import { ApiError, streamMessage } from '../api/client.js'
 import type { ChatModel, CreateMessageRequest } from '../api/types.js'
@@ -6,18 +10,24 @@ import { extractFileIds, getFileErrorCode, isRetryableApiError } from '../api/er
 import { cancelUpload, describeUploadError, uploadAttachment, useUploads } from '../attachments.js'
 import { UnsupportedImageError } from '../imageFormat.js'
 import { useSettings } from '../settings.js'
-import { memoryLibrarySystem } from '../memoryLibrary.js'
+import { fixedSnapshotEntries, fixedSnapshotAuthorizer, newFixedSnapshot, fixedSnapshotText, STABLE_MEMORY_RULE, reuseHistoricalArchive, archiveAuthorizer, archiveSnapshotText, memoryLibraryStaticSystem, snapshotArchive, useMemoryLibrary, memoryPreference, dynamicMemoryEntries, privateLibraryId, saveMemoryEntry, MAX_ENTRY_CHARS, consumeMemoryPins, fixedPersonaEntries, fixedPersonaText } from '../memoryLibrary.js'
+import { recentMemoryContext, smartSelect } from './smartMemory.js'
+import { selectCompactionRecall, compactionRecallAuthorizer, compactionRecallText } from './compactionRecall.js'
 import { noteMemoryReply } from './memoryTasks.js'
 import { appendBranch, getVisibleMessages, normalizeSession, revealMessage, selectVersion } from './branches.js'
 import * as db from './db.js'
 import { deleteRoundsFromSession } from './deleteRounds.js'
 import {
   compactionSystem,
-  estimateNextRequest,
+  compactionProfile,
   getCompactionTrigger,
   pickRoundsToCompact,
   summarizeRounds,
   validCompaction,
+  validManualCompaction,
+  manualRounds,
+  canCompactRound,
+  validateCompaction,
   withoutCompacted,
 } from './compaction.js'
 import {
@@ -28,14 +38,15 @@ import {
   prepareDraftMessage,
 } from './drafts.js'
 import { createLatestReminder } from './latestReminder.js'
+import { appendCompactionVersion, compressionFields, rollbackCompactionVersion, restoreAllCompaction, restoreCompactionBlock } from './compactionVersions.js'
 import {
   applyEvent,
   canContinueReply,
   getContextRounds,
+  getReplyText,
   settleReply,
 } from './reply.js'
 import {
-  buildRequestMessages,
   buildSummary,
   isCoreRound,
   RECENT_ROUNDS,
@@ -43,6 +54,7 @@ import {
 import {
   toSessionSummary,
   type AssistantMessage,
+  type Compaction,
   type FileAttachment,
   type Message,
   type Session,
@@ -191,6 +203,22 @@ export const setSessionPinned = (id: string, pinned: boolean) => {
 const getSession = (id: string) => {
   const cache = get().sessionCache
   return Object.hasOwn(cache, id) ? cache[id] : undefined
+}
+
+/** Explicit user action: save the original question and selected reply, not an AI-generated persona instruction. */
+export const savePersonaFromReply = async (sessionId:string, replyId:string) => {
+  const raw=getSession(sessionId) ?? await db.loadSession(sessionId)
+  if(!raw)throw Error('原会话不在本机；可在记忆库中手动添加原文')
+  const session=normalizeSession(raw), answer=session.messages.find(m=>m.id===replyId)
+  if(!answer||answer.role!=='assistant'||answer.stopReason==='refusal'||(answer.status!=='done'&&answer.status!=='stopped'))throw Error('找不到原始可用回复')
+  const user=session.messages.find(m=>m.id===answer.parentId)
+  if(!user||user.role!=='user')throw Error('找不到原始提问')
+  if(session.contextExcluded?.includes(user.id))throw Error('此轮已排除，请先确认是否允许记忆使用')
+  const text=`【历史原始问答 ${new Date(user.createdAt).toLocaleDateString('zh-CN')}】\n用户：${user.content}\n助手：${getReplyText(answer)}`
+  if(text.length>MAX_ENTRY_CHARS)throw Error('原文超过6000字符，请手动挑选代表性片段；未自动截断')
+  const libraryId=privateLibraryId(sessionId)
+  if(useMemoryLibrary.getState().entries.some(e=>e.libraryId===libraryId&&e.tier==='persona'&&e.text===text))throw Error('该原文已保存在此记忆库')
+  saveMemoryEntry(text,'manual',undefined,libraryId,'persona')
 }
 
 const getStreamController = (id: string) => {
@@ -603,14 +631,67 @@ export const setContextExcludedExact = (id: string, userIds: string[]) => {
 }
 
 export const setContextCompress = (id: string, count: number) => {
-  if (get().importingHistory || deletingSessions.has(id)) {
-    return
-  }
-  if (!getSession(id)) {
-    return
-  }
-  updateSession(id, (current) => ({ ...current, contextCompress: Math.max(0, Math.floor(count)) }))
+  if (get().importingHistory || deletingSessions.has(id) || getStreamController(id) || !getSession(id)) return
+  const current=getSession(id)!
+  const visible=getVisibleMessages(current)
+  const auto=useSettings.getState().autoCompact ? validCompaction(current,visible) : undefined
+  const excluded=new Set(current.contextExcluded ?? [])
+  const selected=getContextRounds(withoutCompacted(visible,auto)).filter(r=>!excluded.has(r[0].id)&&canCompactRound(r,current)).slice(0,Math.max(0,Math.floor(count)))
+  const n=selected.length
+  updateSession(id, current => ({ ...current, contextCompress:n, safeManualRequested:n>0,
+    manualTargetIds:selected.map(r=>r[0].id),manualTargetReplyIds:selected.map(r=>r[1].id),
+    ...(n===0 ? {manualCompaction:undefined, ...(current.manualCompaction ? {compactionVersions:appendCompactionVersion(current,'撤销手动压缩前')} : {})} : {}) }))
   persist(id)
+}
+export const setCompactionProtected = (id:string,userId:string,protectedRound:boolean) => {
+  if (get().importingHistory || deletingSessions.has(id) || getStreamController(id) || !getSession(id)) return
+  updateSession(id,current=>{
+    const ids=new Set(current.compactionProtectedIds ?? [])
+    if(protectedRound) ids.add(userId); else ids.delete(userId)
+    return {...current,compactionProtectedIds:[...ids]}
+  })
+  persist(id)
+}
+/** 只在会话仍存在且摘要能校验、成功落盘后使用；失败时不发送缩减后的历史。 */
+export const setCompactionRecallEnabled = (id:string,enabled:boolean) => {
+  if(get().importingHistory || deletingSessions.has(id) || getStreamController(id) || !getSession(id))return
+  updateSession(id,s=>({...s,compactionRecallEnabled:enabled}));persist(id)
+}
+export const setCompactionProfile = (id:string, profile:'detail'|'balanced') => {
+  if(get().importingHistory || deletingSessions.has(id) || getStreamController(id) || !getSession(id))return
+  updateSession(id,s=>({...s,compactionProfile:profile}));persist(id)
+}
+export const setCompactionPaused = (id:string, paused:boolean) => {
+  if(get().importingHistory || deletingSessions.has(id) || getStreamController(id) || !getSession(id))return
+  updateSession(id,s=>({...s,compactionPaused:paused}));persist(id)
+}
+/** Only compression metadata changes. The version is checked against the current visible branch. */
+export const restoreCompression = async (id:string, action:{kind:'version';index:number}|{kind:'all'}|{kind:'block';source:'auto'|'manual';index:number}) => {
+  const session=getSession(id)
+  if(get().importingHistory || deletingSessions.has(id) || getStreamController(id) || !session)throw new Error('请先结束当前生成或导入任务')
+  const history=getVisibleMessages(session)
+  const next=action.kind==='version'?rollbackCompactionVersion(session,action.index,history):action.kind==='all'?restoreAllCompaction(session,history):restoreCompactionBlock(session,action.source,action.index,history)
+  const previousFields=compressionFields(session)
+  updateSession(id,s=>({...s,...compressionFields(next)}))
+  await persist(id)
+  if(get().sessionSaveErrors[id] || !getSession(id)) {
+    updateSession(id,s=>({...s,...previousFields}))
+    throw new Error('回退保存失败，请检查本地存储空间')
+  }
+}
+const saveSafeCompaction = async (sessionId:string, field:'compaction'|'manualCompaction', next:Compaction, signal:AbortSignal) => {
+  signal.throwIfAborted()
+  const current=getSession(sessionId)
+  if(!current || validateCompaction(next,getVisibleMessages(current),current)?.msgIds.length!==next.msgIds.length)
+    throw new Error('压缩期间对话或保护设置已变化，原文未移出，请重新尝试')
+  const old=compressionFields(current)
+  updateSession(sessionId,session=>({...session,[field]:next,compactionVersions:appendCompactionVersion(session,field==='compaction'?'自动压缩前':'手动压缩前')}))
+  await persist(sessionId)
+  if(get().sessionSaveErrors[sessionId] || !getSession(sessionId)) {
+    updateSession(sessionId,session=>({...session,...old}))
+    throw new Error('压缩摘要本地保存失败，原文未移出')
+  }
+  signal.throwIfAborted()
 }
 
 /** 上下文管理：开关自动压缩，可同时设置 token 水位。 */
@@ -1449,6 +1530,9 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
     /** 本次尝试实际发出的消息，报「图片不支持」时据此找到是哪张图 */
     let sentMessages: CreateMessageRequest['messages'] = []
     let imageRetries = 0
+    // Freeze retrieval on the first attempt; retries/continuation never re-rank it.
+    let archiveSelected = false
+    let recallSelected = false
     // 这次发送里已经缩小重传过的图（本机 id）
     const shrunkImages = new Set<string>()
     for (let attempt = 0; ; attempt += 1) {
@@ -1465,63 +1549,131 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         reply = { ...reply, latestReminder }
         updateReply(sessionId, reply)
         persist(sessionId)
-        // 全局自动压缩：逼近 1M 窗口时先把最早的若干轮交给模型整理成摘要
+        // 安全压缩：手动指定早期轮次 + 自动阈值。摘要全部成功且落盘后才移出原文。
         let history = prepared.history
         let compactionText = ''
-        if (useSettings.getState().autoCompact) {
-          const current = getSession(sessionId)
-          const excluded = new Set(current?.contextExcluded ?? [])
-          if (
-            estimateNextRequest(history, prepared.question, current, excluded) >
-            getCompactionTrigger()
-          ) {
-            const rounds = pickRoundsToCompact(history, current, excluded)
-            if (rounds.length) {
-              set((state) => ({ compacting: { ...state.compacting, [sessionId]: true } }))
-              try {
-                const compaction = await summarizeRounds(
-                  useSettings.getState().apiKey ?? '',
-                  validCompaction(current, history),
-                  rounds,
-                  controller.signal
-                )
-                updateSession(sessionId, (session) => ({ ...session, compaction }))
-                persist(sessionId)
-              } finally {
-                set((state) => ({
-                  compacting: Object.fromEntries(
-                    Object.entries(state.compacting).filter(([id]) => id !== sessionId)
-                  ),
-                }))
+        let compressedIds=new Set<string>()
+        const preference=memoryPreference(useMemoryLibrary.getState(),sessionId)
+        const pure=preference.injection==='pure'
+        const automatic = !pure && useSettings.getState().autoCompact
+        const current = getSession(sessionId)
+        const oldAuto = automatic ? validCompaction(current,history) : undefined
+        const manualHistory = withoutCompacted(history,oldAuto)
+        let manual = validManualCompaction(current,manualHistory)
+        const requested = manualRounds(manualHistory,current)
+        const markCompacting = (on:boolean) => set(state=>({compacting:{...state.compacting,[sessionId]:on}}))
+        try {
+          if (!pure) {
+          if (requested.length && !manual) {
+            markCompacting(true)
+            manual = await summarizeRounds(useSettings.getState().apiKey ?? '',undefined,requested,controller.signal,compactionProfile(current),sessionId)
+            await saveSafeCompaction(sessionId,'manualCompaction',manual,controller.signal)
+          }
+          let auto = oldAuto
+          if (automatic && !current?.compactionPaused) {
+            const excluded = new Set(current?.contextExcluded ?? [])
+            const budgetSession=getSession(sessionId)??current
+            const budgetPreview=budgetSession?previewContextRequest(budgetSession,prepared.question,initial.model??MODEL,initial.thinking,initial.search,history):undefined
+            const predicted=budgetPreview?calibrate(measureRequest(budgetPreview.body,budgetPreview.parts),useCacheDiagnostics.getState().records).estimated:0
+            if (predicted>getCompactionTrigger()) {
+              const rounds=pickRoundsToCompact(history,current,excluded,manual)
+              if(rounds.length) {
+                markCompacting(true)
+                auto=await summarizeRounds(useSettings.getState().apiKey ?? '',oldAuto,rounds,controller.signal,compactionProfile(current),sessionId)
+                await saveSafeCompaction(sessionId,'compaction',auto,controller.signal)
               }
             }
           }
-          const compaction = validCompaction(getSession(sessionId), history)
-          history = withoutCompacted(history, compaction)
-          compactionText = compactionSystem(compaction)
+          const latest=getSession(sessionId)
+          if(!latest || automatic!==useSettings.getState().autoCompact ||
+             JSON.stringify(latest.contextExcluded ?? [])!==JSON.stringify(current?.contextExcluded ?? []))
+            throw new Error('压缩期间上下文设置已变化，请重试')
+          // 不重新总结已经保存的旧块；开关关闭或校验失败的摘要不参与请求。
+          auto=automatic ? validCompaction(latest,history) : undefined
+          const afterAuto=withoutCompacted(history,auto)
+          manual=validManualCompaction(latest,afterAuto)
+          if (manualRounds(afterAuto,latest).length && !manual) throw new Error('手动压缩摘要未通过校验，原文未移出')
+          history=withoutCompacted(afterAuto,manual)
+          compressedIds=new Set([...(auto?.msgIds ?? []),...(manual?.msgIds ?? [])])
+          compactionText=[compactionSystem(auto),compactionSystem(manual)].filter(Boolean).join('\n\n')
+          }
+        } catch(error) {
+          controller.signal.throwIfAborted()
+          throw new Error('安全压缩未完成，未使用失败的摘要：'+(error instanceof Error ? error.message : String(error)))
+        } finally { markCompacting(false) }
+        let memoryData = useMemoryLibrary.getState()
+        const recent=recentMemoryContext(prepared.history,new Set(getSession(sessionId)?.contextExcluded??[]))
+        let notes=reply.memoryTrace?.notes??[], calls=reply.memoryTrace?.calls??0
+        if (!archiveSelected) {
+          let selected:string[]=[]
+          if(!pure&&!prepared.prefix&&preference.retrieval==='smart'&&dynamicMemoryEntries(memoryData,sessionId).length) {
+            const candidates=dynamicMemoryEntries(memoryData,sessionId)
+            const result=await smartSelect(useSettings.getState().apiKey??'',candidates,prepared.question.content,recent,controller.signal,sessionId)
+            selected=result.ids;notes=result.notes;calls=result.calls
+            // Respect edits, revocations and binding changes during asynchronous selection.
+            memoryData=useMemoryLibrary.getState()
+            const active=new Map(dynamicMemoryEntries(memoryData,sessionId).map(e=>[e.id,e.text]))
+            selected=selected.filter(id=>candidates.some(e=>e.id===id&&active.get(id)===e.text))
+            if(JSON.stringify(getSession(sessionId)?.contextExcluded??[])!==JSON.stringify(current?.contextExcluded??[]))throw Error('检索期间上下文设置已改变，请重试')
+          }
+          reply = { ...reply, memoryArchive: pure?undefined:prepared.prefix
+            ? prepared.prefix.memoryArchive
+            : snapshotArchive(memoryData, sessionId, prepared.question.content,recent,selected,preference.pinned,preference.retrieval==='all') }
+          archiveSelected = true
         }
-        // 纯官方语义；仅当会话设置了 contextCompress 时才把最早 N 轮压成摘要。
-        const built = buildRequestMessages(
-          history,
+        const authorizeRecall=compactionRecallAuthorizer(prepared.history,compressedIds,getSession(sessionId))
+        if(!recallSelected) {
+          reply={...reply,compactionRecall:pure?undefined:prepared.prefix ? prepared.prefix.compactionRecall : selectCompactionRecall(prepared.history,compressedIds,prepared.question.content,getSession(sessionId),recent)}
+          recallSelected=true
+        }
+        const currentRecall=pure?undefined:authorizeRecall(reply.compactionRecall)
+        const authorizeArchive = archiveAuthorizer(memoryData, sessionId)
+        let currentArchive = pure?undefined:authorizeArchive(reply.memoryArchive)
+        const excludedForMemory=new Set(getSession(sessionId)?.contextExcluded??[])
+        const liveRounds=getContextRounds(history).filter(([u])=>!excludedForMemory.has(u.id)&&(u.content||u.files.some(f=>f.serverId||f.unsupported)))
+        // A continuation must keep its original input. Only de-duplicate new turns.
+        if(!pure&&!prepared.prefix&&preference.reuseArchive!==false) {
+          const historical=liveRounds.map(([,a])=>authorizeArchive(a.memoryArchive))
+          const reused=reuseHistoricalArchive(currentArchive,historical,preference.pinned)
+          currentArchive=reused.snapshot
+          if(reused.reused.length)notes=[...new Set([...notes,`复用已在历史中的 ${reused.reused.length} 条记忆，不重复追加`])]
+        }
+        const fixed=pure?[]:fixedSnapshotEntries(memoryData,sessionId)
+        const appendFixed=!pure&&preference.cachePolicy!=='legacy'
+        const authorizeFixed=fixedSnapshotAuthorizer(fixed)
+        const fixedDelta=appendFixed?(prepared.prefix?authorizeFixed(prepared.prefix.memoryFixed):newFixedSnapshot(fixed,liveRounds.map(([,a])=>authorizeFixed(a.memoryFixed)))):undefined
+        const fixedPersona=pure||appendFixed?[]:fixedPersonaEntries(memoryData,sessionId)
+        const fixedText=pure?'':appendFixed?(memoryData.enabled&&preference.injection==='standard'?STABLE_MEMORY_RULE:''):memoryLibraryStaticSystem(memoryData, sessionId)
+        if(!pure&&memoryData.enabled&&!currentArchive?.entries.length)notes=[...new Set([...notes,'本轮无新历史档案或人格原文；可能已在历史中'])]
+        if(appendFixed)notes=[...new Set([...notes,`追加式固定记忆：本轮新增 ${fixedDelta?.length??0} 条，其余已在有效历史中`])]
+        reply = { ...reply, memoryArchive: currentArchive, memoryFixed:fixedDelta, compactionRecall: currentRecall,
+          memoryTrace:{injection:preference.injection,retrieval:preference.retrieval,fixed:appendFixed?(fixedDelta??[]):fixed,notes,calls,summaryChars:compactionText.length} }
+        updateReply(sessionId, reply)
+        persist(sessionId)
+        const built = buildAccountedRequest(
+          SYSTEM_PROMPT,history,
           prepared.question,
           prepared.prefix,
           initial.thinking ?? false,
           latestReminder,
-          getSession(sessionId)
+          getSession(sessionId),preference.injection,fixedText,compactionText,
+          {opening:fixedPersonaText(fixedPersona),compression:compressedSourceStats(prepared.history,compressedIds,excludedForMemory),previousRecall:historical=>compactionRecallText(authorizeRecall(historical.compactionRecall)),currentRecall:compactionRecallText(currentRecall),previous: historical => [appendFixed?fixedSnapshotText(authorizeFixed(historical.memoryFixed)):'',archiveSnapshotText(authorizeArchive(historical.memoryArchive)),compactionRecallText(authorizeRecall(historical.compactionRecall))].filter(Boolean).join('\n\n'),
+            current: [appendFixed?fixedSnapshotText(fixedDelta):'',archiveSnapshotText(currentArchive),compactionRecallText(currentRecall)].filter(Boolean).join('\n\n') }
         )
         sentMessages = built.messages
         const events = streamMessage(
           useSettings.getState().apiKey ?? '',
           {
             model: initial.model ?? MODEL,
-            system: [SYSTEM_PROMPT, compactionText, built.system, memoryLibrarySystem(undefined, sessionId, prepared.question.content)].filter(Boolean).join('\n\n'),
+            system: built.system,
             messages: built.messages,
             thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
             safety_check: SAFETY_CHECK,
-            tools: serverTools(initial.search ?? false),
+            tools: preference.privateMode ? [] : serverTools(initial.search ?? false),
             ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
           },
-          controller.signal
+          controller.signal,
+          { kind: 'chat', scope: sessionId, label: '普通聊天', replyId:reply.id, budgetParts:built.parts }
         )
         const blockIndexes = new Map<number, number>()
         for await (const event of events) {
@@ -1632,7 +1784,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       replyDoneListeners.forEach((listener) => listener())
       const session = getSession(sessionId)
       if (session && reply.stopReason !== 'refusal') {
-        void noteMemoryReply(session, reply.id, useSettings.getState().apiKey ?? '').catch(error => console.warn('自动整理记忆未完成', error))
+        try {consumeMemoryPins(sessionId,reply.memoryArchive?.entries.filter(e=>e.reason==='手动指定').map(e=>e.id)??[])}catch{/* 本地设置保存失败不影响已完成回答 */}
+        if(reply.memoryTrace?.injection!=='pure') void noteMemoryReply(session, reply.id, useSettings.getState().apiKey ?? '').catch(error => console.warn('自动整理记忆未完成', error))
       }
     }
   }

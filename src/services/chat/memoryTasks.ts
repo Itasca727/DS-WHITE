@@ -1,6 +1,7 @@
+import { protectedGet, protectedSet } from '../privacyVault.js'
 import { create } from 'zustand'
 import { createId } from '../../utils/id.js'
-import { MAX_ENTRY_CHARS, saveMemoryDraftEntry, libraryForSession, privateLibraryId, registerMemoryLibrary, type MemoryTier } from '../memoryLibrary.js'
+import { MAX_ENTRY_CHARS, saveMemoryDraftEntry, activeMemoryLibraries, useMemoryLibrary, privateLibraryId, registerMemoryLibrary, type MemoryTier } from '../memoryLibrary.js'
 import { buildSummaryBatches, DEFAULT_SUMMARY_PROMPT, generateSummaryBatch, isSummaryTooLong, memorySummaryRounds, type SummaryRound } from './memorySummary.js'
 import type { Session } from './types.js'
 
@@ -13,7 +14,7 @@ const KEY = 'white:memory-tasks:v2'
 const empty = (): Data => ({ jobs: {}, drafts: [], auto: {}, prompt: DEFAULT_SUMMARY_PROMPT })
 const load = (): Data => {
   try {
-    const data = JSON.parse(localStorage.getItem(KEY) || 'null') as Data | null
+    const data = JSON.parse(protectedGet(KEY) || 'null') as Data | null
     if (!data || !data.jobs || !Array.isArray(data.drafts) || !data.auto || typeof data.prompt !== 'string') return empty()
     return {...data, jobs:Object.fromEntries(Object.entries(data.jobs).map(([id,j])=>[id,{...j,libraryId:j.libraryId??privateLibraryId(j.sessionId)}])),drafts:data.drafts.map(d=>({...d,libraryId:d.libraryId??privateLibraryId(d.sessionId)}))}
   } catch { return empty() }
@@ -22,7 +23,7 @@ export const useMemoryTasks = create<State>(() => ({ ...load(), running: {} }))
 const commit = (patch: Partial<Data>) => {
   const { jobs, drafts, auto, prompt } = useMemoryTasks.getState()
   const next = { jobs, drafts, auto, prompt, ...patch }
-  localStorage.setItem(KEY, JSON.stringify(next))
+  protectedSet(KEY, JSON.stringify(next))
   useMemoryTasks.setState(next)
 }
 const active = new Map<string, AbortController>()
@@ -41,10 +42,11 @@ export const configureAuto = (session: Session, enabled: boolean, every: number)
   commit({ auto: { ...auto, [session.id]: config } })
   if (!enabled && jobs[session.id]?.kind === 'auto') active.get(session.id)?.abort()
 }
-const makeJob = (sessionId: string, kind: Job['kind'], rounds: SummaryRound[]): Job => {
+const makeJob = (sessionId: string, kind: Job['kind'], rounds: SummaryRound[], target=privateLibraryId(sessionId)): Job => {
   const queue = buildSummaryBatches(rounds)
   if (!queue.length) throw new Error('没有可总结的已完成轮次')
-  const libraryId = libraryForSession(sessionId)
+  const libraryId = target
+  if(!activeMemoryLibraries(useMemoryLibrary.getState(),sessionId).includes(libraryId))throw Error('请先启用或绑定目标记忆库')
   registerMemoryLibrary(libraryId)
   return { id: createId(), sessionId, libraryId, kind, queue, done: 0, prompt: useMemoryTasks.getState().prompt }
 }
@@ -102,13 +104,13 @@ export const resumeMemoryJob = async (sessionId: string, apiKey: string) => {
     throw error
   } finally { active.delete(sessionId); setRunning(sessionId, false) }
 }
-export const startMemoryJob = async (session: Session, start: number, end: number, apiKey: string) => {
+export const startMemoryJob = async (session: Session, start: number, end: number, apiKey: string, target=privateLibraryId(session.id)) => {
   if (!apiKey.trim()) throw new Error('请先设置 DeepSeek API Key')
   const state = useMemoryTasks.getState()
   if (state.jobs[session.id] || active.has(session.id)) throw new Error('已有未完成任务，请先继续或放弃')
   const rounds = memorySummaryRounds(session)
   if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || start > end || end > rounds.length) throw new Error('总结范围无效')
-  const job = makeJob(session.id, 'manual', rounds.slice(start - 1, end))
+  const job = makeJob(session.id, 'manual', rounds.slice(start - 1, end),target)
   commit({ jobs: { ...state.jobs, [session.id]: job } })
   await resumeMemoryJob(session.id, apiKey)
 }

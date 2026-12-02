@@ -1,7 +1,9 @@
+// WHITE V11 source upgrade
 import type { MessageParam } from '../api/types.js'
+import { estimateTextTokens } from '../api/requestBudget.js'
 import { useMemory } from '../memory.js'
 import { recallRounds, type RecallHit } from './recall.js'
-import { getContextRounds, getReplyText, toRequestMessages } from './reply.js'
+import { getContextRounds, getReplyText, toRequestMessages, type RequestArchive } from './reply.js'
 import type { AssistantMessage, Message, Session, UserMessage } from './types.js'
 
 /**
@@ -14,7 +16,7 @@ export const CORE_ROUNDS_MAX = 24
 export const SUMMARY_TOKENS = 640
 export const RECALL_TOKENS = 1000
 
-export const estimateTokens = (text: string) => Math.ceil((text || '').length / 2)
+export const estimateTokens = estimateTextTokens
 
 export const estimateHistoryTokens = (history: Message[]) =>
   getContextRounds(history).reduce(
@@ -272,36 +274,22 @@ export const buildRequestMessages = (
   prefix: AssistantMessage | undefined,
   thinking: boolean,
   latestReminder: string | undefined,
-  session?: Session
+  session?: Session,
+  memory?: RequestArchive
 ): BuiltRequest => {
   const excluded = new Set(session?.contextExcluded ?? [])
-  const compress = Math.max(0, session?.contextCompress ?? 0)
-  const rounds = getContextRounds(history).filter(([user]) => !excluded.has(user.id))
+  // 安全压缩只由 store 在分批摘要完整落盘后执行；此函数绝不按轮数丢弃原文。
+  return { messages: toRequestMessages(history,question,prefix,thinking,latestReminder,excluded,memory), system:'' }
+}
 
-  // 旧版的「按预算自动压缩」已并入全局的自动压缩（设置里同一个开关），这里不再处理。
-
-  if (!compress) {
-    return {
-      messages: toRequestMessages(
-        history,
-        question,
-        prefix,
-        thinking,
-        latestReminder,
-        excluded
-      ),
-      system: '',
-    }
-  }
-  const toCompress = rounds.slice(0, compress)
-  const keep = rounds.slice(compress)
-  const keepHistory: Message[] = []
-  for (const [user, reply] of keep) {
-    keepHistory.push(user, reply)
-  }
-  const summary = buildSummary(toCompress)
-  return {
-    messages: toRequestMessages(keepHistory, question, prefix, thinking, latestReminder),
-    system: summary ? `【早期对话摘要】\n${summary}` : '',
-  }
+/** V7: one request assembly path used by normal chat and tests. Only explicit settings change the stable opening. */
+export const buildMemoryAwareRequest = (
+  base:string, history:Message[], question:UserMessage, prefix:AssistantMessage|undefined, thinking:boolean,
+  reminder:string|undefined, session:Session|undefined, mode:'standard'|'natural'|'pure',
+  fixed:string, summary:string, memory:RequestArchive
+) => {
+  const natural=mode==='natural', pure=mode==='pure'
+  const opening=[...(natural?[fixed,summary]:[]),memory.opening].filter(Boolean).join('\n\n')
+  const built=buildRequestMessages(history,question,prefix,thinking,reminder,session,pure?undefined:{...memory,opening})
+  return {messages:built.messages,system:pure||natural?base:[base,summary,built.system,fixed].filter(Boolean).join('\n\n')}
 }

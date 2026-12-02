@@ -1,4 +1,7 @@
+// WHITE V11 source upgrade
+import { securityLog } from '../privacyVault.js'
 import { translate, type TranslationMessage } from '../../i18n/index.js'
+import { beginCacheRequest, type RequestTag } from './cacheDiagnostics.js'
 import { readMessageEvent } from './parseEvent.js'
 import { readServerSentEvents } from './sse.js'
 import type {
@@ -7,6 +10,7 @@ import type {
   FileObject,
   FilePurpose,
   MessageStreamEvent,
+  MessageUsage,
 } from './types.js'
 
 /** 构建期 API 地址，默认 https://api.deepseek.com；本地开发支持开发服务器代理 */
@@ -166,46 +170,60 @@ const hasFile = (body: CreateMessageRequest) =>
 export async function* streamMessage(
   apiKey: string,
   body: CreateMessageRequest,
-  signal: AbortSignal
+  signal: AbortSignal,
+  tag: RequestTag = { kind: 'auxiliary', label: '其他 Messages API' }
 ): AsyncGenerator<MessageStreamEvent> {
-  const response = await request(`${ANTHROPIC_BASE_URL}/messages`, {
-    method: 'POST',
-    headers: {
-      ...anthropicHeaders(apiKey, hasFile(body)),
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-    },
-    body: JSON.stringify({ ...body, stream: true }),
-    signal,
-  })
-  const contentType = response.headers.get('Content-Type') ?? ''
-  if (!response.body || !contentType.includes('text/event-stream')) {
-    throw await readErrorResponse(response, 'protocol', '')
-  }
-  for await (const { event: eventName, data } of readServerSentEvents(response.body, signal)) {
-    let payload: unknown
-    try {
-      payload = JSON.parse(data)
-    } catch {
-      if (eventName !== 'error') {
+  securityLog(`官方 Messages 请求 · ${tag.kind}`)
+  const finish = await beginCacheRequest(body, tag)
+  let finalUsage: MessageUsage | undefined
+  let completed = false
+  let runtimeTools = false
+  try {
+    const response = await request(`${ANTHROPIC_BASE_URL}/messages`, {
+      method: 'POST',
+      headers: {
+        ...anthropicHeaders(apiKey, hasFile(body)),
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({ ...body, stream: true }),
+      signal,
+    })
+    const contentType = response.headers.get('Content-Type') ?? ''
+    if (!response.body || !contentType.includes('text/event-stream')) {
+      throw await readErrorResponse(response, 'protocol', '')
+    }
+    for await (const { event: eventName, data } of readServerSentEvents(response.body, signal)) {
+      let payload: unknown
+      try {
+        payload = JSON.parse(data)
+      } catch {
+        if (eventName !== 'error') {
+          continue
+        }
+      }
+      if (isErrorBody(payload)) {
+        throw new ApiError('stream', payload.error.message)
+      }
+      if (eventName === 'error') {
+        throw new ApiError('stream', data)
+      }
+      const event = readMessageEvent(payload)
+      if (!event) {
         continue
       }
+      // 官方要求只用最后一个 message_delta.usage，不与 message_start 相加。
+      if (event.type === 'message_delta' && event.usage) finalUsage = event.usage
+      if (event.type === 'message_stop') completed = true
+      if(event.type==='content_block_start' && ['server_tool_use','web_search_tool_result','web_fetch_tool_result','tool_use'].includes(event.content_block.type)) runtimeTools=true
+      yield event
+      if (event.type === 'message_stop') {
+        return
+      }
     }
-    if (isErrorBody(payload)) {
-      throw new ApiError('stream', payload.error.message)
-    }
-    if (eventName === 'error') {
-      throw new ApiError('stream', data)
-    }
-    const event = readMessageEvent(payload)
-    if (!event) {
-      continue
-    }
-    yield event
-    if (event.type === 'message_stop') {
-      return
-    }
+    // 服务端没有提供错误内容时保持为空，不推测断流原因。
+    throw new ApiError('interrupted', '')
+  } finally {
+    finish(completed ? 'complete' : finalUsage ? 'incomplete' : 'failed', finalUsage, runtimeTools)
   }
-  // 服务端没有提供错误内容时保持为空，不推测断流原因。
-  throw new ApiError('interrupted', '')
 }
