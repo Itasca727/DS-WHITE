@@ -1,12 +1,13 @@
+import { assessWindow,type WindowEvidence } from './windowBudget.js'
 import { create } from 'zustand'
 import type { CreateMessageRequest, MessageUsage } from './types.js'
 import { measureRequest,measureMessage,estimateTextTokens,calibrate,predictCache,type Budget,type BudgetParts,type Prediction } from './requestBudget.js'
 
 export type RequestKind = 'chat' | 'memory-summary' | 'auxiliary'
-export type RequestTag = { kind: RequestKind; scope?: string; label?: string; replyId?:string; budgetParts?:BudgetParts }
+export type RequestTag = { kind: RequestKind; scope?: string; label?: string; replyId?:string; budgetParts?:BudgetParts; windowEvidence?:WindowEvidence }
 export type CacheUsage = { prompt_tokens: number; prompt_cache_hit_tokens: number; prompt_cache_miss_tokens: number }
 export type PrefixDiff = { previousCount: number; currentCount: number; commonMessages: number; systemChanged: boolean; optionsChanged: string[]; firstChange: string; previousRole?: string; currentRole?: string; previousBytes?:number; commonBytes?:number; requestGapMs?:number; firstChar?:number; currentBytes?:number; exactField?:string; previousFieldChars?:number; currentFieldChars?:number }
-export type CacheRecord = { id: string; at: number; kind: RequestKind; scope?: string; label?: string; model: string; status: 'complete' | 'incomplete' | 'failed'; usage?: CacheUsage; diff?: PrefixDiff; compared: boolean; replyId?:string; budget?:Budget; estimatedInput?:number; runtimeTools?:boolean; outputTokens?:number; cachePrediction?:Prediction }
+export type CacheRecord = { id: string; at: number; kind: RequestKind; scope?: string; label?: string; model: string; status: 'complete' | 'incomplete' | 'failed'; usage?: CacheUsage; diff?: PrefixDiff; compared: boolean; replyId?:string; budget?:Budget; estimatedInput?:number; runtimeTools?:boolean; outputTokens?:number; cachePrediction?:Prediction;windowEvidence?:WindowEvidence;firstInputTokens?:number }
 type State = { enabled: boolean; records: CacheRecord[]; autoCheck:boolean; threshold:number; minTokens:number; rawCompare:boolean }
 const KEY = 'white:cache-diagnostics:v1'
 const defaults:State={enabled:true,records:[],autoCheck:true,threshold:60,minTokens:8192,rawCompare:false}
@@ -123,7 +124,7 @@ export const beginCacheRequest = async (body: CreateMessageRequest, tag: Request
   let diff: PrefixDiff | undefined
   let cachePrediction:Prediction|undefined
   const budget=measureRequest(body,tag.budgetParts)
-  const estimatedInput=calibrate(budget,useCacheDiagnostics.getState().records).estimated
+  const estimatedInput=tag.windowEvidence&&tag.scope?assessWindow(tag.windowEvidence,useCacheDiagnostics.getState().records,tag.scope).estimated:calibrate(budget,useCacheDiagnostics.getState().records).estimated
   const {enabled,rawCompare}=useCacheDiagnostics.getState()
   if (enabled) {
     try {
@@ -143,10 +144,10 @@ export const beginCacheRequest = async (body: CreateMessageRequest, tag: Request
       }
     } catch { /* WebCrypto unavailable: usage logging still works */ }
   }
-  return (status: CacheRecord['status'], usage?: MessageUsage, runtimeTools?:boolean) => {
+  return (status: CacheRecord['status'], usage?: MessageUsage, runtimeTools?:boolean,firstInputTokens?:number) => {
     try {
       if (generation !== epoch) return
-      const row: CacheRecord = { id, at, kind: tag.kind, scope: tag.scope, label: tag.label, model: body.model, status, usage: normalizeCacheUsage(usage), diff, compared: !!diff,replyId:tag.replyId,budget,estimatedInput,runtimeTools:runtimeTools===undefined?undefined:runtimeTools||!!usage?.server_tool_use?.web_search_requests||!!usage?.server_tool_use?.tool_search,outputTokens:usage?.output_tokens,cachePrediction }
+      const row: CacheRecord = { id, at, kind: tag.kind, scope: tag.scope, label: tag.label, model: body.model, status, usage: normalizeCacheUsage(usage), diff, compared: !!diff,replyId:tag.replyId,budget,estimatedInput,runtimeTools:runtimeTools===undefined?undefined:runtimeTools||!!usage?.server_tool_use?.web_search_requests||!!usage?.server_tool_use?.tool_search,outputTokens:usage?.output_tokens,cachePrediction,windowEvidence:tag.windowEvidence,firstInputTokens }
       const state = useCacheDiagnostics.getState()
       save({ ...state, records: [row, ...state.records].slice(0,120) })
       // Failed/incomplete requests are not a trustworthy warm-cache reference.

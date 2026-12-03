@@ -1,4 +1,4 @@
-import { compactionSourceMark } from './compaction.js'
+import { compactionSourceMark,validateCompaction } from './compaction.js'
 import { getContextRounds, getReplyText } from './reply.js'
 import type { CompactionRecallSnapshot, Message, Session, UserMessage, AssistantMessage } from './types.js'
 type Round=[UserMessage,AssistantMessage]
@@ -27,14 +27,25 @@ export const selectCompactionRecall=(history:Message[],covered:ReadonlySet<strin
   const allRounds=getContextRounds(history)
   const allowed=new Set(available(history,covered,session).map(r=>r[0].id))
   const docs=allRounds.flatMap((round,index)=>allowed.has(round[0].id)?[{round,index,text:source(round)}]:[])
+  const eventById=new Map<string,{ids:string[];text:string}>()
+  for(const comp of [session?.compaction,session?.manualCompaction]) {
+    if(!comp)continue
+    for(const block of validateCompaction(comp,history,session)?.blocks??[]) {
+      if(block.event?.version!==1||!block.msgIds.every(id=>allowed.has(id)))continue
+      const headers=[...block.text.matchAll(/^【来源 R([0-9]+)\.[0-9.]+】[ \t]*$/gm)]
+      const bodies=new Map<number,string>()
+      for(let i=0;i<headers.length;i++){const m=headers[i]!,n=Number(m[1]);bodies.set(n,(bodies.get(n)??'')+block.text.slice(m.index!+m[0].length,headers[i+1]?.index??block.text.length))}
+      block.msgIds.forEach((id,i)=>eventById.set(id,{ids:block.msgIds,text:(bodies.get(i+1)??'').toLowerCase()}))
+    }
+  }
   const df=new Map<string,number>()
   const scored=docs.map(doc=>{
-    const low=doc.text.toLowerCase(),matches=q.filter(t=>low.includes(t))
+    const low=doc.text.toLowerCase(),direct=q.filter(t=>low.includes(t)),indexed=primary.filter(t=>!direct.includes(t)&&eventById.get(doc.round[0].id)?.text.includes(t)),matches=[...direct,...(indexed.length>=2||indexed.some(t=>/^[a-z0-9]{4,}$/.test(t))?indexed:[])]
     for(const t of matches)df.set(t,(df.get(t)??0)+1)
     return {...doc,matches,low}
   }).filter(d=>d.matches.length)
   const weight=(t:string)=>Math.log(1+(docs.length+1)/(1+(df.get(t)??0)))*(main.has(t)?3:0.6)
-  const ranked=scored.map(doc=>({...doc,score:doc.matches.reduce((n,t)=>n+weight(t),0)/Math.sqrt(Math.max(1,doc.text.length/1800))})).sort((a,b)=>b.score-a.score||a.index-b.index)
+  const ranked=scored.map(doc=>({...doc,score:doc.matches.reduce((n,t)=>n+weight(t)*(doc.low.includes(t)?1:0.35),0)/Math.sqrt(Math.max(1,doc.text.length/1800))})).sort((a,b)=>b.score-a.score||a.index-b.index)
   const output:CompactionRecallSnapshot[]=[];const seen=new Set<string>();let remaining=9600
   const push=(doc:{round:Round;text:string},at:number,limit:number)=>{
     const [u,a]=doc.round;if(seen.has(u.id)||remaining<300)return
@@ -49,10 +60,10 @@ export const selectCompactionRecall=(history:Message[],covered:ReadonlySet<strin
     output.push({userId:u.id,replyId:a.id,sourceMark:compactionSourceMark(doc.round),start,text});seen.add(u.id);remaining-=text.length
   }
   const winners=ranked.slice(0,3)
-  for(const doc of winners){const best=[...doc.matches].sort((a,b)=>weight(b)-weight(a))[0]!;push(doc,doc.low.indexOf(best),3000)}
+  for(const doc of winners){const best=[...doc.matches].sort((a,b)=>(doc.low.includes(b)?1:0.35)*weight(b)-(doc.low.includes(a)?1:0.35)*weight(a))[0]!;push(doc,doc.low.indexOf(best),3000)}
   // Only the actual immediate neighbor; never jump across excluded or uncompressed rounds.
   const best=winners[0]
-  if(best&&remaining>=800){const neighbors=[best.index-1,best.index+1].map(i=>docs.find(d=>d.index===i)).filter((d):d is typeof docs[number]=>!!d&&!seen.has(d.round[0].id));const neighbor=neighbors.find(d=>d.text.length<=Math.min(remaining,2400));if(neighbor)push(neighbor,0,2400)}
+  if(best&&remaining>=800){const neighbors=[best.index-1,best.index+1].map(i=>docs.find(d=>d.index===i)).filter((d):d is typeof docs[number]=>!!d&&!seen.has(d.round[0].id));const fits=neighbors.filter(d=>d.text.length<=Math.min(remaining,2400));const event=eventById.get(best.round[0].id);const neighbor=fits.find(d=>event?.ids.includes(d.round[0].id))??fits[0];if(neighbor)push(neighbor,0,2400)}
   return output
 }
 /** Keep old snapshots byte-for-byte. Revalidate source, branch and exclusion before replay. */

@@ -22,7 +22,7 @@ export const zh = {
   whiteHours: '{h} 小时 {m} 分',
   whiteMinutes: '{m} 分钟',
   whiteSignatureAlt: 'Chris 与 WHITE 的签名',
-  appName: 'WHITE',
+  appName: 'WHITE Pro',
   deleteSessionModalContentTitle: '永久删除对话',
   deleteSessionWithFilesDescription: '删除后，该对话及其中上传的文件将不可恢复。确认删除吗？',
   cancel: '取消',

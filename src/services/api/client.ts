@@ -1,3 +1,4 @@
+import { firstInputCount } from './windowBudget.js'
 // WHITE V11 source upgrade
 import { securityLog } from '../privacyVault.js'
 import { translate, type TranslationMessage } from '../../i18n/index.js'
@@ -176,6 +177,7 @@ export async function* streamMessage(
   securityLog(`官方 Messages 请求 · ${tag.kind}`)
   const finish = await beginCacheRequest(body, tag)
   let finalUsage: MessageUsage | undefined
+  let firstInputTokens:number|undefined
   let completed = false
   let runtimeTools = false
   try {
@@ -213,6 +215,7 @@ export async function* streamMessage(
         continue
       }
       // 官方要求只用最后一个 message_delta.usage，不与 message_start 相加。
+      if(event.type==='message_start'&&firstInputTokens===undefined)firstInputTokens=firstInputCount(event.message.usage)
       if (event.type === 'message_delta' && event.usage) finalUsage = event.usage
       if (event.type === 'message_stop') completed = true
       if(event.type==='content_block_start' && ['server_tool_use','web_search_tool_result','web_fetch_tool_result','tool_use'].includes(event.content_block.type)) runtimeTools=true
@@ -224,6 +227,6 @@ export async function* streamMessage(
     // 服务端没有提供错误内容时保持为空，不推测断流原因。
     throw new ApiError('interrupted', '')
   } finally {
-    finish(completed ? 'complete' : finalUsage ? 'incomplete' : 'failed', finalUsage, runtimeTools)
+    finish(completed ? 'complete' : finalUsage ? 'incomplete' : 'failed', finalUsage, runtimeTools, firstInputTokens)
   }
 }

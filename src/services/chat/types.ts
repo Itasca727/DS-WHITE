@@ -165,13 +165,16 @@ export type Session = {
   compactionPaused?: boolean
   compactionProfile?: CompactionProfile
   compactionVersions?: CompactionVersion[]
+  /** V12 numeric last-job status, no raw text or API error body. */
+  manualPendingV12?: boolean
+  compactionNotice?: {at:number;saved:number;kept:number;failed:number;deferred:number;calls:number;reasons:string[]}
 }
 
 /** 自动压缩的结果：msgIds 中的轮次不再原样发送，由 text 代替。 */
 export type CompactionRecallSnapshot = { userId: string; replyId: string; sourceMark: string; start: number; text: string }
 export type CompactionProfile = 'detail' | 'balanced'
 export type CompactionVersion = { createdAt: number; label: string; auto?: Compaction; manual?: Compaction }
-export type CompactionBlock = { text: string; msgIds: string[]; replyIds: string[]; sourceMarks: string[]; coveredTokens: number; createdAt: number }
+export type CompactionBlock = { text: string; msgIds: string[]; replyIds: string[]; sourceMarks: string[]; coveredTokens: number; createdAt: number; event?:{version:1;from:number;to:number} }
 export type Compaction = {
   /** V5 分批摘要，旧版本没有此字段，因此需要重新整理。 */
   blocks?: CompactionBlock[]

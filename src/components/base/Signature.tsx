@@ -3,9 +3,9 @@ import type { CSSProperties } from 'react'
 import styles from './Signature.module.css'
 
 const SOURCES = {
-  gradient: 'icons/signature.png',
+  gradient: 'icons/signature-pro.png',
   /** 侧栏用的纯色版 */
-  solid: 'icons/signature-solid.png',
+  solid: 'icons/signature-pro-solid.png',
 }
 
 /**

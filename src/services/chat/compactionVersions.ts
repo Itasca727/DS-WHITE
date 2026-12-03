@@ -25,7 +25,7 @@ export const applyCompactionVersion = (session: Session, version: CompactionVers
   const ids=manual?.msgIds ?? []
   return {...session, compaction:auto, manualCompaction:manual, contextCompress:ids.length,
     safeManualRequested:ids.length>0, manualTargetIds:ids,
-    manualTargetReplyIds:manual?.blocks?.flatMap(b=>b.replyIds) ?? [], compactionPaused:true}
+    manualTargetReplyIds:manual?.blocks?.flatMap(b=>b.replyIds) ?? [], compactionPaused:true,compactionNotice:undefined,manualPendingV12:false}
 }
 export const rollbackCompactionVersion = (session: Session, index: number, history: Message[]): Session => {
   const versions=session.compactionVersions ?? []
@@ -49,5 +49,5 @@ export const compressionFields = (session:Session) => ({
   compaction:session.compaction, manualCompaction:session.manualCompaction, contextCompress:session.contextCompress,
   safeManualRequested:session.safeManualRequested, manualTargetIds:session.manualTargetIds,
   manualTargetReplyIds:session.manualTargetReplyIds, compactionPaused:session.compactionPaused,
-  compactionVersions:session.compactionVersions, compactionProfile:session.compactionProfile,
+  compactionVersions:session.compactionVersions, compactionProfile:session.compactionProfile, compactionNotice:session.compactionNotice,manualPendingV12:session.manualPendingV12,
 })

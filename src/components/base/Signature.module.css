@@ -4,8 +4,8 @@
   display: block;
   flex-shrink: 0;
   width: var(--sig-width);
-  /* 签名图片宽高比 900:354 */
-  height: calc(var(--sig-width) * 354 / 900);
+  /* 签名图片宽高比 900:484 */
+  height: calc(var(--sig-width) * 484 / 900);
   user-select: none;
   pointer-events: none;
 }

@@ -1,7 +1,8 @@
 // WHITE V11 source upgrade
 import { create } from 'zustand'
 import { buildAccountedRequest,previewContextRequest,compressedSourceStats } from './contextPreview.js'
-import { measureRequest,calibrate } from '../api/requestBudget.js'
+import { measureRequest } from '../api/requestBudget.js'
+import { assessWindow,windowEvidence,windowConfig,requestFiles } from '../api/windowBudget.js'
 import { useCacheDiagnostics } from '../api/cacheDiagnostics.js'
 import { createId } from '../../utils/id.js'
 import { ApiError, streamMessage } from '../api/client.js'
@@ -10,7 +11,7 @@ import { extractFileIds, getFileErrorCode, isRetryableApiError } from '../api/er
 import { cancelUpload, describeUploadError, uploadAttachment, useUploads } from '../attachments.js'
 import { UnsupportedImageError } from '../imageFormat.js'
 import { useSettings } from '../settings.js'
-import { fixedSnapshotEntries, fixedSnapshotAuthorizer, newFixedSnapshot, fixedSnapshotText, STABLE_MEMORY_RULE, reuseHistoricalArchive, archiveAuthorizer, archiveSnapshotText, memoryLibraryStaticSystem, snapshotArchive, useMemoryLibrary, memoryPreference, dynamicMemoryEntries, privateLibraryId, saveMemoryEntry, MAX_ENTRY_CHARS, consumeMemoryPins, fixedPersonaEntries, fixedPersonaText } from '../memoryLibrary.js'
+import { activeMemoryLibraries, fixedSnapshotEntries, fixedSnapshotAuthorizer, newFixedSnapshot, fixedSnapshotText, STABLE_MEMORY_RULE, reuseHistoricalArchive, archiveAuthorizer, archiveSnapshotText, memoryLibraryStaticSystem, snapshotArchive, useMemoryLibrary, memoryPreference, dynamicMemoryEntries, privateLibraryId, saveMemoryEntry, MAX_ENTRY_CHARS, consumeMemoryPins, fixedPersonaEntries, fixedPersonaText } from '../memoryLibrary.js'
 import { recentMemoryContext, smartSelect } from './smartMemory.js'
 import { selectCompactionRecall, compactionRecallAuthorizer, compactionRecallText } from './compactionRecall.js'
 import { noteMemoryReply } from './memoryTasks.js'
@@ -22,7 +23,7 @@ import {
   compactionProfile,
   getCompactionTrigger,
   pickRoundsToCompact,
-  summarizeRounds,
+  attemptCompaction,
   validCompaction,
   validManualCompaction,
   manualRounds,
@@ -638,7 +639,7 @@ export const setContextCompress = (id: string, count: number) => {
   const excluded=new Set(current.contextExcluded ?? [])
   const selected=getContextRounds(withoutCompacted(visible,auto)).filter(r=>!excluded.has(r[0].id)&&canCompactRound(r,current)).slice(0,Math.max(0,Math.floor(count)))
   const n=selected.length
-  updateSession(id, current => ({ ...current, contextCompress:n, safeManualRequested:n>0,
+  updateSession(id, current => ({ ...current, contextCompress:n, safeManualRequested:n>0, manualPendingV12:n>0,
     manualTargetIds:selected.map(r=>r[0].id),manualTargetReplyIds:selected.map(r=>r[1].id),
     ...(n===0 ? {manualCompaction:undefined, ...(current.manualCompaction ? {compactionVersions:appendCompactionVersion(current,'撤销手动压缩前')} : {})} : {}) }))
   persist(id)
@@ -679,13 +680,16 @@ export const restoreCompression = async (id:string, action:{kind:'version';index
     throw new Error('回退保存失败，请检查本地存储空间')
   }
 }
-const saveSafeCompaction = async (sessionId:string, field:'compaction'|'manualCompaction', next:Compaction, signal:AbortSignal) => {
+const saveSafeCompaction = async (sessionId:string, field:'compaction'|'manualCompaction', next:Compaction|undefined, signal:AbortSignal,notice:NonNullable<Session['compactionNotice']>) => {
   signal.throwIfAborted()
   const current=getSession(sessionId)
-  if(!current || validateCompaction(next,getVisibleMessages(current),current)?.msgIds.length!==next.msgIds.length)
+  if(!current || (next&&validateCompaction(next,getVisibleMessages(current),current)?.msgIds.length!==next.msgIds.length))
     throw new Error('压缩期间对话或保护设置已变化，原文未移出，请重新尝试')
   const old=compressionFields(current)
-  updateSession(sessionId,session=>({...session,[field]:next,compactionVersions:appendCompactionVersion(session,field==='compaction'?'自动压缩前':'手动压缩前')}))
+  updateSession(sessionId,session=>({...session,[field]:next,compactionNotice:notice,
+    ...(field==='manualCompaction'?{contextCompress:next?.msgIds.length??0,safeManualRequested:!!next?.msgIds.length,manualPendingV12:false,manualTargetIds:next?.msgIds??[],manualTargetReplyIds:next?.blocks?.flatMap(b=>b.replyIds)??[]}:{}),
+    ...(field==='compaction'&&(notice.kept||notice.failed||notice.deferred)?{compactionPaused:true}:{}),
+    compactionVersions:appendCompactionVersion(session,field==='compaction'?'自动压缩前':'手动压缩前')}))
   await persist(sessionId)
   if(get().sessionSaveErrors[sessionId] || !getSession(sessionId)) {
     updateSession(sessionId,session=>({...session,...old}))
@@ -1550,6 +1554,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         updateReply(sessionId, reply)
         persist(sessionId)
         // 安全压缩：手动指定早期轮次 + 自动阈值。摘要全部成功且落盘后才移出原文。
+        let compressionAttempted=false
         let history = prepared.history
         let compactionText = ''
         let compressedIds=new Set<string>()
@@ -1564,23 +1569,27 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         const markCompacting = (on:boolean) => set(state=>({compacting:{...state.compacting,[sessionId]:on}}))
         try {
           if (!pure) {
-          if (requested.length && !manual) {
-            markCompacting(true)
-            manual = await summarizeRounds(useSettings.getState().apiKey ?? '',undefined,requested,controller.signal,compactionProfile(current),sessionId)
-            await saveSafeCompaction(sessionId,'manualCompaction',manual,controller.signal)
-          }
           let auto = oldAuto
-          if (automatic && !current?.compactionPaused) {
+          if (requested.length && !manual) {
+            compressionAttempted=true;markCompacting(true)
+            const result=current?.manualPendingV12===true
+              ? await attemptCompaction(useSettings.getState().apiKey??'',undefined,requested,history,controller.signal,compactionProfile(current),sessionId)
+              : {next:undefined,notice:{at:Date.now(),saved:0,kept:requested.length,failed:0,deferred:0,calls:0,reasons:['旧版或失效的待整理任务已取消，请重新确认']}}
+            await saveSafeCompaction(sessionId,'manualCompaction',result.next,controller.signal,result.notice)
+            manual=result.next
+          }
+          if (automatic && !current?.compactionPaused && !compressionAttempted) {
             const excluded = new Set(current?.contextExcluded ?? [])
             const budgetSession=getSession(sessionId)??current
-            const budgetPreview=budgetSession?previewContextRequest(budgetSession,prepared.question,initial.model??MODEL,initial.thinking,initial.search,history):undefined
-            const predicted=budgetPreview?calibrate(measureRequest(budgetPreview.body,budgetPreview.parts),useCacheDiagnostics.getState().records).estimated:0
+            const budgetPreview=budgetSession?previewContextRequest(budgetSession,prepared.question,initial.model??MODEL,initial.thinking,initial.search,history,prepared.prefix):undefined
+            const predicted=budgetPreview?assessWindow(budgetPreview.evidence,useCacheDiagnostics.getState().records,sessionId).high:0
             if (predicted>getCompactionTrigger()) {
-              const rounds=pickRoundsToCompact(history,current,excluded,manual)
+              const rounds=pickRoundsToCompact(history,budgetSession,excluded,manual,Math.max(0,Math.ceil((predicted-getCompactionTrigger()+24_000)/0.35)))
               if(rounds.length) {
-                markCompacting(true)
-                auto=await summarizeRounds(useSettings.getState().apiKey ?? '',oldAuto,rounds,controller.signal,compactionProfile(current),sessionId)
-                await saveSafeCompaction(sessionId,'compaction',auto,controller.signal)
+                compressionAttempted=true;markCompacting(true)
+                const result=await attemptCompaction(useSettings.getState().apiKey??'',oldAuto,rounds,history,controller.signal,compactionProfile(current),sessionId)
+                await saveSafeCompaction(sessionId,'compaction',result.next,controller.signal,result.notice)
+                auto=result.next
               }
             }
           }
@@ -1661,9 +1670,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             current: [appendFixed?fixedSnapshotText(fixedDelta):'',archiveSnapshotText(currentArchive),compactionRecallText(currentRecall)].filter(Boolean).join('\n\n') }
         )
         sentMessages = built.messages
-        const events = streamMessage(
-          useSettings.getState().apiKey ?? '',
-          {
+        const requestBody:CreateMessageRequest = {
             model: initial.model ?? MODEL,
             system: built.system,
             messages: built.messages,
@@ -1671,9 +1678,14 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             safety_check: SAFETY_CHECK,
             tools: preference.privateMode ? [] : serverTools(initial.search ?? false),
             ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
-          },
+          }
+        const windowProfile=windowConfig(preference,memoryData.enabled,getSession(sessionId)?.compactionRecallEnabled!==false,activeMemoryLibraries(memoryData,sessionId))
+        const evidence=windowEvidence(requestBody,measureRequest(requestBody,built.parts),requestFiles(prepared.history,prepared.question),windowProfile)
+        const finalWindow=assessWindow(evidence,useCacheDiagnostics.getState().records,sessionId)
+        if(finalWindow.blocked)throw new Error(`预计输入风险 ${finalWindow.high.toLocaleString()} tokens，预留输出后可能超窗。原文未删除或擅自排除。请查看上下文详细预算；可整理长事件或明确调整发送范围，再重试。${finalWindow.unknown?' 文档或网页内容存在不可见开销，估算不是硬上限。':''}`)
+        const events=streamMessage(useSettings.getState().apiKey??'',requestBody,
           controller.signal,
-          { kind: 'chat', scope: sessionId, label: '普通聊天', replyId:reply.id, budgetParts:built.parts }
+          { kind: 'chat', scope: sessionId, label: '普通聊天', replyId:reply.id, budgetParts:built.parts,windowEvidence:evidence }
         )
         const blockIndexes = new Map<number, number>()
         for await (const event of events) {

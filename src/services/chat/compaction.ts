@@ -1,5 +1,6 @@
 // WHITE V11 source upgrade
 import { streamMessage } from '../api/client.js'
+import { planEventBatches,runEventBatches,shortExchangePreserved,type compressionBudget } from './eventCompaction.js'
 import { estimateTokens } from './context.js'
 import { isSummaryTooLong, splitText, SUMMARY_INPUT_BYTES } from './memorySummary.js'
 import { getContextRounds, getReplyText } from './reply.js'
@@ -153,14 +154,15 @@ export const pickRoundsToCompact = (
   history: Message[],
   session: Session | undefined,
   excluded: ReadonlySet<string>,
-  manual?: Compaction
+  manual?: Compaction,
+  minimumReduction=0
 ): Round[] => {
   const compaction = validCompaction(session, history)
   const rounds = getContextRounds(withoutCompacted(withoutCompacted(history, compaction),manual)).filter(
     ([user]) => !excluded.has(user.id)
   )
-  const keep = getKeepTokens(session)
   let remaining = rounds.reduce((sum, round) => sum + compactionRoundTokens(round), 0)
+  const keep = Math.max(0,Math.min(getKeepTokens(session),remaining-minimumReduction))
   const picked: Round[] = []
   for (const round of rounds.slice(0, Math.max(0, rounds.length - MIN_KEEP_ROUNDS))) {
     if (remaining <= keep) {
@@ -212,13 +214,14 @@ export const validateDetailedSummary = (text:string,parts:SourcePart[],profile:C
   }
   return text.trim()
 }
-const summarizePart = async (apiKey: string,parts:SourcePart[],signal: AbortSignal,profile:CompactionProfile,scope?:string): Promise<string[]> => {
+const summarizePart = async (apiKey: string,parts:SourcePart[],signal: AbortSignal,profile:CompactionProfile,scope?:string,budget?:ReturnType<typeof compressionBudget>,eventMode=false): Promise<string[]> => {
   signal.throwIfAborted()
   const input=inputOf(parts)
   let text='', completed=false, reason: string | undefined
   try {
+    budget?.take()
     for await (const event of streamMessage(apiKey, {
-      model:'deepseek-flash',system:SUMMARIZER_SYSTEM+'\n'+profileLimits(profile).target,messages:[{role:'user',content:input}],
+      model:'deepseek-flash',system:SUMMARIZER_SYSTEM+'\n'+profileLimits(profile).target+(eventMode?'\n这些连续轮次属于候选事件，保持前因后果；每个来源仍单独编号。用户或助手的短句（80字符以内）必须逐字保留，不把短日常改写成长段分析。重要引语保持原样，不推测。':''),messages:[{role:'user',content:input}],
       thinking:{type:'disabled'},tools:[],safety_check:{level:'high'}
     },signal,{kind:'memory-summary',label:'高保真上下文分批压缩',scope})) {
       if(event.type==='content_block_start' && event.content_block.type==='text') text+=event.content_block.text
@@ -228,43 +231,70 @@ const summarizePart = async (apiKey: string,parts:SourcePart[],signal: AbortSign
     }
     signal.throwIfAborted()
     if (completed && reason==='max_tokens') throw new Error('summary output limit: too many tokens')
-    if(!completed || reason!=='end_turn' || !text.trim()) throw new Error('摘要未完整结束、被拒绝或为空')
+    if(!completed)throw new Error('摘要未完整结束')
+    if(reason!=='end_turn')throw new Error('摘要非正常结束：'+(reason??'未知'))
+    if(!text.trim())throw new Error('摘要为空')
     return [validateDetailedSummary(text,parts,profile)]
   } catch(error) {
     signal.throwIfAborted()
     // Retry a too-large request or incomplete multi-source response by subdivision; no silent fallback.
     const coverageError=error instanceof Error && /摘要来源不完整|摘要细节量不足/.test(error.message)
-    if(parts.length>1 && (isSummaryTooLong(error)||coverageError)) {
+    if(parts.length>1 && (isSummaryTooLong(error)||(!eventMode&&coverageError))) {
       const mid=Math.ceil(parts.length/2)
-      return [...await summarizePart(apiKey,parts.slice(0,mid),signal,profile,scope),...await summarizePart(apiKey,parts.slice(mid),signal,profile,scope)]
+      return [...await summarizePart(apiKey,parts.slice(0,mid),signal,profile,scope,budget,eventMode),...await summarizePart(apiKey,parts.slice(mid),signal,profile,scope,budget,eventMode)]
     }
     const only=parts[0]
     if(only && isSummaryTooLong(error) && Array.from(only.text).length>512) {
       const chars=Array.from(only.text),mid=Math.ceil(chars.length/2)
-      return [...await summarizePart(apiKey,[{id:only.id+'.1',text:chars.slice(0,mid).join('')}],signal,profile,scope),...await summarizePart(apiKey,[{id:only.id+'.2',text:chars.slice(mid).join('')}],signal,profile,scope)]
+      return [...await summarizePart(apiKey,[{id:only.id+'.1',text:chars.slice(0,mid).join('')}],signal,profile,scope,budget,eventMode),...await summarizePart(apiKey,[{id:only.id+'.2',text:chars.slice(mid).join('')}],signal,profile,scope,budget,eventMode)]
     }
     throw error
   }
 }
 /** Commit only when every part completes and every batch actually saves estimated tokens. */
-export const summarizeRounds = async (apiKey: string, previous: Compaction | undefined, rounds: Round[], signal: AbortSignal,profile:CompactionProfile='detail',scope?:string): Promise<Compaction> => {
+export const summarizeRounds = async (apiKey: string, previous: Compaction | undefined, rounds: Round[], signal: AbortSignal,profile:CompactionProfile='detail',scope?:string,budget?:ReturnType<typeof compressionBudget>,eventMode=false): Promise<Compaction> => {
   if (!apiKey.trim() || !rounds.length) throw new Error('没有可整理的轮次或未设置 API Key')
   const blocks=[...(previous?.blocks ?? [])],limits=profileLimits(profile)
   if(rounds.some(r=>!canCompactRound(r)))throw new Error('发现不适合文字压缩的轮次，已停止')
   let ordinal=0
-  for (const group of compactionBatches(rounds,profile)) {
+  for (const group of (eventMode?[rounds]:compactionBatches(rounds,profile))) {
     const parts=group.flatMap(round=>{const id=++ordinal;return splitText(transcript(round),limits.budget-512).map((text,i)=>({id:`R${id}.${i+1}`,text}))})
     const outputs:string[]=[];let batch:SourcePart[]=[]
     for(const part of parts){
-      if(batch.length&&bytes(inputOf([...batch,part]))>limits.budget){outputs.push(...await summarizePart(apiKey,batch,signal,profile,scope));batch=[]}
+      if(batch.length&&bytes(inputOf([...batch,part]))>limits.budget){outputs.push(...await summarizePart(apiKey,batch,signal,profile,scope,budget,eventMode));batch=[]}
       batch.push(part)
     }
-    if(batch.length)outputs.push(...await summarizePart(apiKey,batch,signal,profile,scope))
+    if(batch.length)outputs.push(...await summarizePart(apiKey,batch,signal,profile,scope,budget,eventMode))
     const text=outputs.join('\n\n')
+    if(eventMode) {
+      const headers=[...text.matchAll(/^【来源 R([0-9]+)\.[0-9.]+】[ \t]*$/gm)]
+      const bodies=new Map<number,string>()
+      for(let i=0;i<headers.length;i++){const m=headers[i]!;const id=Number(m[1]);bodies.set(id,(bodies.get(id)??'')+text.slice(m.index!+m[0].length,headers[i+1]?.index??text.length))}
+      for(let i=0;i<group.length;i++){const r=group[i]!;if(!shortExchangePreserved(r[0].content,getReplyText(r[1]),bodies.get(ordinal-group.length+i+1)??''))throw new Error('摘要短句原话校验未通过')}
+    }
     const coveredTokens=group.reduce((sum,r)=>sum+compactionRoundTokens(r),0)
-    if(estimateTokens(text)>=coveredTokens) throw new Error('本批摘要不比原文短；为避免无效压缩，本次未应用')
+    if(estimateTokens(text)>=coveredTokens || (eventMode&&coveredTokens-estimateTokens(text)<Math.max(64,Math.ceil(coveredTokens*0.12)))) throw new Error('本批摘要不比原文短；为避免无效压缩，本次未应用')
     blocks.push({text,msgIds:group.map(r=>r[0].id),replyIds:group.map(r=>r[1].id),sourceMarks:group.map(compactionSourceMark),coveredTokens,createdAt:Date.now()})
   }
   signal.throwIfAborted()
   return fromBlocks(blocks)!
+}
+
+/** V12: plan contiguous chronological event candidates, preserve existing blocks byte-for-byte. */
+export const attemptCompaction = async (apiKey:string,previous:Compaction|undefined,rounds:Round[],history:Message[],signal:AbortSignal,profile:CompactionProfile='detail',scope?:string) => {
+  const positions=new Map(getContextRounds(history).map((r,i)=>[r[0].id,i]))
+  const oldIds=new Set(previous?.msgIds??[]),limits=profileLimits(profile)
+  const eligible=rounds.filter(r=>!oldIds.has(r[0].id)&&canCompactRound(r)&&positions.has(r[0].id))
+  const groups=planEventBatches(eligible.map(r=>({value:r,tokens:compactionRoundTokens(r),bytes:bytes(transcript(r))+128,at:r[0].createdAt,shortOnly:r[0].content.length<=80&&getReplyText(r[1]).length<=80,index:positions.get(r[0].id)!})),limits.budget-256,profile==='detail'?24:36)
+  const result=await runEventBatches(groups,signal,async(group,budget)=>{
+    const next=await summarizeRounds(apiKey,undefined,group,signal,profile,scope,budget,true)
+    // Store a source-derived time span. The existing IDs and source marks remain authoritative.
+    return next.blocks!.map(block=>({...block,event:{version:1 as const,from:group[0]![0].createdAt,to:group.at(-1)![1].createdAt}}))
+  })
+  const additions=result.accepted.flat()
+  const blocks=[...(previous?.blocks??[]),...additions]
+  // Manual targets are validated in history order. Do not reorder previously saved automatic blocks.
+  const next=fromBlocks(blocks)
+  const notice={at:Date.now(),saved:additions.reduce((n,b)=>n+b.msgIds.length,0),kept:result.kept,failed:result.failed,deferred:result.deferred,calls:result.calls,reasons:result.reasons}
+  return {next,notice}
 }

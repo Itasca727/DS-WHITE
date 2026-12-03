@@ -1,3 +1,4 @@
+import { estimateTextTokens } from '../api/requestBudget.js'
 import { getContextRounds, getReplyText } from './reply.js'
 import type { AssistantMessage, Message, UserMessage } from './types.js'
 
@@ -24,7 +25,7 @@ const tokenize = (text: string) => {
   return [...words, ...grams]
 }
 
-const estimateTokens = (text: string) => Math.ceil((text || '').length / 2)
+const estimateTokens = estimateTextTokens
 
 /**
  * 本地 BM25 召回：只看当前会话里、尚未进入核心/近期窗口的旧轮次。

@@ -1,3 +1,4 @@
+import './WhiteV12.css'
 // WHITE V11 source upgrade
 import clsx from "clsx";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
@@ -382,6 +383,9 @@ export const ContextPanel = ({
               <h3 className={styles.cardTitle}>{t("contextCompressTitle")}</h3>
               <span className={styles.cardSub}>{t("contextCompressSub")}</span>
             </div>
+            <div className={styles.tags}><span className={styles.tag}>原文保留</span><span className={styles.tagAccent+' '+styles.tag}>{(compaction?.msgIds.length??0)+(manual?.msgIds.length??0)} 轮已整理</span></div>
+            {session.compactionNotice&&<div className={styles.stackNote} role="status">最近整理：{session.compactionNotice.saved} 轮已归档 · {session.compactionNotice.kept+session.compactionNotice.failed+session.compactionNotice.deferred} 轮保留原文{session.compactionPaused?' · 自动整理已暂停':''}<details><summary>整理详情</summary><div>{session.compactionNotice.calls} 次整理调用 · {session.compactionNotice.reasons.join('、')||'全部通过校验'}</div></details></div>}
+            <details className="white-v12-fold"><summary>手动整理与档案</summary>
             <div className={styles.stepRow}>
               <span className={styles.stepWord}>
                 {t("contextCompressEarliest")}
@@ -450,9 +454,9 @@ export const ContextPanel = ({
             <label className={styles.stackNote}>压缩保真度 <select value={profile} disabled={busy||restoring} onChange={e=>setCompactionProfile(session.id,e.target.value==='balanced'?'balanced':'detail')}>
               <option value="detail">细节优先（默认）</option><option value="balanced">均衡节省</option>
             </select></label>
-            <p className={styles.stackNote}>{profile==='detail'?'每批最多 6 轮、约 12 KB；期望保留约 35%～60% 原文文字量，逐来源校验，长片段低于 25% 将拒绝或拆批。':'每批最多 12 轮、约 21 KB；期望保留约 20%～40% 原文文字量，长片段低于 12% 将拒绝或拆批。'} 自动压缩近期原文保留目标约 {fmt(getKeepTokens(session))} 估算 tokens。只影响新摘要；不是语义保留率保证。</p>
+            <p className={styles.stackNote}>{profile==='detail'?'事件候选最多 24 轮、约 12 KB；全短句事件不付费整理；混合事件短句逐字保留。':'事件候选最多 36 轮、约 21 KB；全短句事件不付费整理；混合事件短句逐字保留。'} 自动压缩近期原文保留目标约 {fmt(getKeepTokens(session))} 估算 tokens。只影响新摘要；不是语义保留率保证。</p>
             <p className={styles.stackNote}>本次选择预计 {selectionPreview.length} 轮，约 {fmt(selectionPreview.reduce((n,r)=>n+roundTokens(r),0))} tokens 原文；实际节省量在成功后显示。</p>
-            <p className={styles.stackNote}>手动压缩不再直接截取。选择轮数后确认，下次发送时分批调用 AI（额外计费）。全部完成并保存后才替换请求原文；失败不压缩。已保护、附件和工具轮次跳过。</p>
+            <p className={styles.stackNote}>手动压缩不再直接截取。选择轮数后确认，下次发送时分批调用 AI（额外计费）。仅通过校验并保存的事件替换请求原文；失败或收益不足的事件保留原文。每次最多 48 次整理调用。已保护、附件和工具轮次跳过。</p>
             <div className={styles.quick}>
               <button type="button" disabled={busy || restoring || !selectionPreview.length} onClick={()=>{if(window.confirm(`确认下次发送时对最早 ${targetCount} 个可压缩轮次进行 AI 分批整理？会产生额外 API 费用。原文仍保留在本机聊天记录，不会因压缩而删除。`))setContextCompress(session.id,targetCount)}}>确认分批压缩</button>
               <button type="button" disabled={busy||restoring} onClick={()=>{setTargetCount(0);setTyped(null);setContextCompress(session.id,0)}}>撤销手动压缩</button>
@@ -468,7 +472,7 @@ export const ContextPanel = ({
                   const saved=kind==='auto'?session.compaction:session.manualCompaction;
                   const active=kind==='auto'?compaction:manual;
                   return (saved?.blocks ?? []).map((block,index)=>active?.blocks?.includes(block)?<details key={`${kind}-${index}`} style={{margin:'8px 0'}}>
-                    <summary>{kind==='auto'?'自动':'手动'}摘要块 {index+1} · {block.msgIds.length} 轮 · {fmt(rounds.filter(([u])=>block.msgIds.includes(u.id)).reduce((n,r)=>n+roundTokens(r),0))} → {fmt(estimateTokens(block.text))} 估算 tokens</summary>
+                    <summary>{kind==='auto'?'自动':'手动'}档案 {index+1} · {block.event?new Date(block.event.from).toLocaleDateString()+' · ':''}{block.msgIds.length} 轮 · {fmt(rounds.filter(([u])=>block.msgIds.includes(u.id)).reduce((n,r)=>n+roundTokens(r),0))} → {fmt(estimateTokens(block.text))} 估算 tokens</summary>
                     <pre style={{whiteSpace:'pre-wrap',wordBreak:'break-word',maxHeight:300,overflow:'auto'}}>{block.text}</pre>
                     <button type="button" disabled={busy||restoring} onClick={()=>void restore({kind:'block',source:kind,index},'恢复这个摘要块对应的原文，保留其余有效摘要？')}>仅恢复这块原文</button>
                   </details>:null)
@@ -489,7 +493,7 @@ export const ContextPanel = ({
               </div>):null}
               {restoring?<p role="status">正在保存回退状态…</p>:null}
               {restoreError?<p role="alert">{restoreError}</p>:null}
-              <label className={styles.stackNote}><input type="checkbox" checked={session.compactionPaused===true} disabled={busy||restoring} onChange={e=>setCompactionPaused(session.id,e.target.checked)}/> 暂停本会话新的自动压缩</label>
+  
               <p className={styles.stackNote}>{session.compactionPaused?'已暂停。现有有效摘要仍可使用；不会自动重新压缩恢复的原文。':'是否自动压缩仍受全局开关控制。'} 恢复不改变手动排除范围；若历史超出窗口，发送可能失败。若全局自动压缩关闭，自动摘要不会参与请求。</p>
             </div>
             {stats.manualCount > 0 ? (
@@ -519,6 +523,7 @@ export const ContextPanel = ({
               </div>
             ) : null}
             <label className={styles.stackNote}><input type="checkbox" checked={session.compactionRecallEnabled!==false} disabled={busy} onChange={e=>setCompactionRecallEnabled(session.id,e.target.checked)}/> 召回已压缩原文（本地检索，每轮最多 9600 字符，不额外调用 API）</label>
+            </details>
             <div className={styles.divider} />
             <div className={styles.autoRow}>
               <div className={styles.autoText}>
@@ -538,6 +543,7 @@ export const ContextPanel = ({
                 <span />
               </button>
             </div>
+            <label className={styles.stackNote}><input type="checkbox" checked={session.compactionPaused===true} disabled={busy||restoring} onChange={e=>setCompactionPaused(session.id,e.target.checked)}/> 暂停本会话新的自动压缩</label>
             {/* 两种压缩同时开着时，说明它们怎么叠加 */}
             {autoCompact && compress > 0 ? (
               <p className={styles.stackNote}>
@@ -548,6 +554,7 @@ export const ContextPanel = ({
 
           {/* 发送哪些轮次 */}
           <section className={clsx(styles.card, styles.rangeCard)}>
+            <details className="white-v12-range"><summary>发送范围与原文保护 <span>{excluded.size?`已排除 ${excluded.size} 轮`:'全部纳入'}</span></summary>
             <div className={styles.rangeHead}>
               <div className={styles.rangeTitle}>
                 <h3 className={styles.cardTitle}>{t("contextRangeTitle")}</h3>
@@ -627,6 +634,7 @@ export const ContextPanel = ({
                 </>
               )}
             </div>
+            </details>
           </section>
         </div>
       </aside>

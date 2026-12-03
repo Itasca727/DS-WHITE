@@ -105,7 +105,7 @@ export const AboutPage = () => {
         <div ref={bodyRef} className={styles.body}>
           <div className={styles.hero}>
             <Signature width={132} motion="still" alt={t('appName')} />
-            <div className={styles.version}>DS WHITE · V1</div>
+            <div className={styles.version}>WHITE Pro · V13</div>
           </div>
 
           <section className={clsx(styles.card, 'white-glass')}>

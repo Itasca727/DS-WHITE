@@ -25,7 +25,7 @@ export const en = {
   whiteHours: '{h}h {m}m',
   whiteMinutes: '{m} min',
   whiteSignatureAlt: 'Signature of Chris and WHITE',
-  appName: 'WHITE',
+  appName: 'WHITE Pro',
   deleteSessionModalContentTitle: 'Delete chat?',
   deleteSessionWithFilesDescription:
     'This chat and its uploaded files will be permanently deleted and cannot be recovered. Delete this chat?',
