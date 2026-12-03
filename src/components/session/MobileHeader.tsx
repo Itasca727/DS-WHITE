@@ -39,7 +39,7 @@ export const MobileHeader = ({
               size="xl"
               tone="primary"
               icon={<IconDataOutline16 />}
-              aria-label={t('contextManagerButton')}
+              aria-label="记忆管理"
               onClick={onContext}
             />
           ) : null}

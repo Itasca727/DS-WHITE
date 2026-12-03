@@ -1,3 +1,7 @@
+import { withoutLinkedMemories,saveReviewedMemories } from '../memoryLibrary.js'
+import { flushVault } from '../privacyVault.js'
+import { semanticScores } from '../semanticIndex.js'
+import type { MemoryMeta,RetrievalDecision } from '../memoryV14.js'
 // WHITE V11 source upgrade
 import { create } from 'zustand'
 import { makeReviewJob,chooseReviewGroup,splitReviewGroup,eligibleReviewRounds,acceptedReviewBlocks,mergeReviewBlocks,reviewCounts,runReviewGroups,type ReviewJob,type ReviewMode,type ReviewProgress } from './reviewCompaction.js'
@@ -739,6 +743,23 @@ export const editReviewV131=async(id:string,groupId:string,text:string)=>{
   const issue=reviewTextIssue(text,rounds,job.profile)
   await updateReviewJob(id,{...job,groups:job.groups.map(g=>g.id===groupId?{...g,state:'draft',draft:text,issue,reason:issue,interrupted:false}:g)})
 }
+export const setAllReviewLibraryV14=async(id:string,libraryId:string)=>{
+ const current=requireReviewIdle(id),job=current.reviewJobV131;if(!job)throw Error('没有审核任务')
+ if(libraryId.startsWith('private:')&&libraryId!==privateLibraryId(id))throw Error('目标库无权限')
+ await updateReviewJob(id,{...job,groups:job.groups.map(g=>g.state==='applied'?g:{...g,libraryId,state:g.state==='accepted'?'draft':g.state})})
+}
+export const saveReviewOnlyV14=async(id:string,groupId:string)=>reviewWithLock(id,async controller=>{
+ const current=getSession(id)!,job=current.reviewJobV131,g=job?.groups.find(x=>x.id===groupId)
+ if(!job||!g||!g.draft?.trim()||g.interrupted||g.state==='applied'||!eligibleReviewRounds(g,current,getVisibleMessages(current)))throw Error('候选或原文不可用')
+ const key=`${job.id}:${g.id}`;saveReviewedMemories(id,[{id:'v14:'+key,libraryId:g.libraryId??privateLibraryId(id),text:g.draft,meta:{...(g.meta??{importance:'B'}),origin:{sessionId:id,key}}}]);await flushVault();controller.signal.throwIfAborted()
+ await updateReviewJob(id,{...job,groups:job.groups.map(x=>x.id===groupId?{...x,state:'kept',reason:'仅入库，原文保留'}:x)})
+})
+export const setReviewMetaV14=async(id:string,groupId:string,meta:MemoryMeta,libraryId:string)=>{
+ const current=requireReviewIdle(id),job=current.reviewJobV131,group=job?.groups.find(g=>g.id===groupId)
+ if(!job||!group||group.state==='applied')throw Error('档案不可编辑')
+ if(libraryId.startsWith('private:')&&libraryId!==privateLibraryId(id))throw Error('目标库无权限')
+ await updateReviewJob(id,{...job,groups:job.groups.map(g=>g.id===groupId?{...g,meta,libraryId,state:g.state==='accepted'?'draft':g.state}:g)})
+}
 export const decideReviewV131=async(id:string,groupId:string,decision:'accepted'|'kept'|'queued')=>{
   const s=requireReviewIdle(id),job=s.reviewJobV131,group=job?.groups.find(g=>g.id===groupId)
   if(!job||!group||!group.eligible||group.state==='applied')throw new Error('档案不可操作')
@@ -775,6 +796,17 @@ const applyReviewedV131=async(id:string,job:ReviewJob,signal:AbortSignal,history
   const oldAuto=validCompaction(current,visible),oldManual=validManualCompaction(current,withoutCompacted(visible,oldAuto))
   const field=job.source==='auto'&&useSettings.getState().autoCompact?'compaction':'manualCompaction'
   const next=mergeReviewBlocks(field==='compaction'?oldAuto:oldManual,blocks,visible)
+  // Compare fully assembled dry-run bodies before saving; future queries/recall may differ.
+  const prospective={...current,[field]:next,...(field==='manualCompaction'?{contextCompress:next?.msgIds.length??0,safeManualRequested:!!next?.msgIds.length,manualTargetIds:next?.msgIds??[],manualTargetReplyIds:next?.blocks?.flatMap(b=>b.replyIds)??[]}: {})}
+  const q:UserMessage={id:'v14-preview',role:'user',content:'',files:[],createdAt:Date.now()}
+  const a=previewContextRequest(current,q,MODEL,undefined,undefined,history),b=previewContextRequest(prospective,q,MODEL,undefined,undefined,history)
+  if(measureRequest(b.body,b.parts).raw>=measureRequest(a.body,a.parts).raw)throw Error('组装后预计无净节省，原文保留')
+  // Write the selected library first; vault must actually finish. If session save fails,
+  // original remains, saved memory is retained and retry is idempotent.
+  saveReviewedMemories(id,blocks.map((block,i)=>{const g=job.groups.find(x=>x.id===groupIds[i])!;const key=block.memoryKey!;return {id:'v14:'+key,libraryId:g.libraryId??privateLibraryId(id),text:block.text,meta:{...(g.meta??{importance:'B' as const}),origin:{sessionId:id,key},from:block.event?.from,to:block.event?.to}}}))
+  await flushVault()
+  signal.throwIfAborted()
+  if(!reviewTaskAllowed(id)||getSession(id)!==current)throw Error('会话已变化；记忆已保存，原文未压缩')
   const previous=compressionFields(current),priorJob=current.reviewJobV131
   const applied={...job,groups:job.groups.map(g=>groupIds.includes(g.id)?{...g,state:'applied' as const}:g)}
   const counts=reviewCounts(applied)
@@ -784,7 +816,7 @@ const applyReviewedV131=async(id:string,job:ReviewJob,signal:AbortSignal,history
     compactionVersions:appendCompactionVersion(s,'人工审核前')}))
   await persist(id)
   if(!getSession(id)||get().sessionSaveErrors[id]){
-    updateSession(id,s=>({...s,...previous,reviewJobV131:priorJob}));throw new Error('审核应用保存失败，未替换原文')
+    updateSession(id,s=>({...s,...previous,reviewJobV131:priorJob}));throw new Error('记忆已保存，但压缩状态保存失败；原文保留，可重试')
   }
   return blocks.reduce((n,b)=>n+b.msgIds.length,0)
 }
@@ -1648,6 +1680,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
     // Freeze retrieval on the first attempt; retries/continuation never re-rank it.
     let archiveSelected = false
     let recallSelected = false
+    let selectionStatus:RetrievalDecision['status']|undefined
     // 这次发送里已经缩小重传过的图（本机 id）
     const shrunkImages = new Set<string>()
     for (let attempt = 0; ; attempt += 1) {
@@ -1667,6 +1700,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         // V13.1: no paid V12 pending task is replayed. Default auto mode generates drafts, not applied summaries.
         let history = prepared.history
         let compactionText = ''
+        const linkedKeys=new Set<string>()
         let compressedIds=new Set<string>()
         const preference=memoryPreference(useMemoryLibrary.getState(),sessionId)
         const pure=preference.injection==='pure'
@@ -1707,25 +1741,31 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           history=withoutCompacted(afterAuto,manual)
           compressedIds=new Set([...(auto?.msgIds??[]),...(manual?.msgIds??[])])
           compactionText=[compactionSystem(auto),compactionSystem(manual)].filter(Boolean).join('\n\n')
+          for(const block of [...(auto?.blocks??[]),...(manual?.blocks??[])])if(block.memoryKey)linkedKeys.add(block.memoryKey)
         }
-        let memoryData = useMemoryLibrary.getState()
+        let memoryData = withoutLinkedMemories(useMemoryLibrary.getState(),sessionId,linkedKeys)
         const recent=recentMemoryContext(prepared.history,new Set(getSession(sessionId)?.contextExcluded??[]))
         let notes=reply.memoryTrace?.notes??[], calls=reply.memoryTrace?.calls??0
         if (!archiveSelected) {
-          let selected:string[]=[]
+          let selected:string[]=[],policy:RetrievalDecision|undefined
+          const vectorCandidates=dynamicMemoryEntries(memoryData,sessionId)
+          const rawVectors=!pure&&!prepared.prefix&&preference.semantic&&preference.retrieval!=='all'?await semanticScores(vectorCandidates,prepared.question.content+'\n'+recent,controller.signal):undefined
+          memoryData=withoutLinkedMemories(useMemoryLibrary.getState(),sessionId,linkedKeys)
+          const vectors=rawVectors?Object.fromEntries(dynamicMemoryEntries(memoryData,sessionId).filter(e=>vectorCandidates.some(v=>v.id===e.id&&v.text===e.text&&v.libraryId===e.libraryId)).flatMap(e=>rawVectors[e.id]===undefined?[]:[[e.id,rawVectors[e.id]!]])):undefined
           if(!pure&&!prepared.prefix&&preference.retrieval==='smart'&&dynamicMemoryEntries(memoryData,sessionId).length) {
             const candidates=dynamicMemoryEntries(memoryData,sessionId)
-            const result=await smartSelect(useSettings.getState().apiKey??'',candidates,prepared.question.content,recent,controller.signal,sessionId)
-            selected=result.ids;notes=result.notes;calls=result.calls
+            const result=await smartSelect(useSettings.getState().apiKey??'',candidates,prepared.question.content,recent,controller.signal,sessionId,vectors)
+            selected=result.ids;notes=result.notes;calls=result.calls;policy=result
             // Respect edits, revocations and binding changes during asynchronous selection.
-            memoryData=useMemoryLibrary.getState()
+            memoryData=withoutLinkedMemories(useMemoryLibrary.getState(),sessionId,linkedKeys)
             const active=new Map(dynamicMemoryEntries(memoryData,sessionId).map(e=>[e.id,e.text]))
             selected=selected.filter(id=>candidates.some(e=>e.id===id&&active.get(id)===e.text))
             if(JSON.stringify(getSession(sessionId)?.contextExcluded??[])!==JSON.stringify(current?.contextExcluded??[]))throw Error('检索期间上下文设置已改变，请重试')
           }
           reply = { ...reply, memoryArchive: pure?undefined:prepared.prefix
             ? prepared.prefix.memoryArchive
-            : snapshotArchive(memoryData, sessionId, prepared.question.content,recent,selected,preference.pinned,preference.retrieval==='all') }
+            : snapshotArchive(memoryData, sessionId, prepared.question.content,recent,selected,preference.pinned,preference.retrieval==='all',policy,vectors) }
+          selectionStatus=policy?.status
           archiveSelected = true
         }
         const authorizeRecall=compactionRecallAuthorizer(prepared.history,compressedIds,getSession(sessionId))
@@ -1753,8 +1793,9 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         const fixedText=pure?'':appendFixed?(memoryData.enabled&&preference.injection==='standard'?STABLE_MEMORY_RULE:''):memoryLibraryStaticSystem(memoryData, sessionId)
         if(!pure&&memoryData.enabled&&!currentArchive?.entries.length)notes=[...new Set([...notes,'本轮无新历史档案或人格原文；可能已在历史中'])]
         if(appendFixed)notes=[...new Set([...notes,`追加式固定记忆：本轮新增 ${fixedDelta?.length??0} 条，其余已在有效历史中`])]
+        const reusedTrace=pure?[]:[...new Map(liveRounds.flatMap(([,a])=>[...(appendFixed?authorizeFixed(a.memoryFixed):[]),...(authorizeArchive(a.memoryArchive)?.entries??[])]).map(e=>[e.id,{id:e.id,text:e.text.slice(0,180),tier:e.tier??'archive',scope:e.scope}])).values()]
         reply = { ...reply, memoryArchive: currentArchive, memoryFixed:fixedDelta, compactionRecall: currentRecall,
-          memoryTrace:{injection:preference.injection,retrieval:preference.retrieval,fixed:appendFixed?(fixedDelta??[]):fixed,notes,calls,summaryChars:compactionText.length} }
+          memoryTrace:{injection:preference.injection,retrieval:preference.retrieval,fixed:appendFixed?(fixedDelta??[]):fixed,notes,calls,summaryChars:compactionText.length,reused:reusedTrace,selection:selectionStatus} }
         updateReply(sessionId, reply)
         persist(sessionId)
         const built = buildAccountedRequest(

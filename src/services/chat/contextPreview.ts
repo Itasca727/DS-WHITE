@@ -1,3 +1,4 @@
+import { withoutLinkedMemories } from '../memoryLibrary.js'
 import { windowEvidence,windowConfig,requestFiles } from '../api/windowBudget.js'
 import type { CreateMessageRequest } from '../api/types.js'
 import { estimateTextTokens, measureRequest, type BudgetParts } from '../api/requestBudget.js'
@@ -27,12 +28,13 @@ export const buildAccountedRequest=(...args:[...head:Parameters<typeof buildMemo
   return {...built,parts}
 }
 export const previewContextRequest=(session:Session,question:UserMessage,model:CreateMessageRequest['model']='deepseek-flash',thinking?:boolean,search?:boolean,historyOverride?:Message[],prefix?:AssistantMessage)=>{
-  const settings=useSettings.getState(),data=useMemoryLibrary.getState(),p=memoryPreference(data,session.id),pure=p.injection==='pure'
+  const settings=useSettings.getState(),rawData=useMemoryLibrary.getState(),p=memoryPreference(rawData,session.id),pure=p.injection==='pure'
   const visible=historyOverride??getVisibleMessages(session),excluded=new Set(session.contextExcluded??[])
   const auto=!pure&&settings.autoCompact?validCompaction(session,visible):undefined
   const afterAuto=withoutCompacted(visible,auto),manual=pure?undefined:validManualCompaction(session,afterAuto)
   const history=withoutCompacted(afterAuto,manual),covered=new Set([...(auto?.msgIds??[]),...(manual?.msgIds??[])])
   const summary=[compactionSystem(auto),compactionSystem(manual)].filter(Boolean).join('\n\n')
+  const data=withoutLinkedMemories(rawData,session.id,new Set([...(auto?.blocks??[]),...(manual?.blocks??[])].flatMap(b=>b.memoryKey?[b.memoryKey]:[])))
   const live=getContextRounds(history).filter(([u])=>!excluded.has(u.id)&&(u.content||u.files.some(f=>(f.serverId&&!f.unsupported)||f.unsupported)))
   const recent=recentMemoryContext(visible,excluded),archiveAuth=archiveAuthorizer(data,session.id),recallAuth=compactionRecallAuthorizer(visible,covered,session)
   const archive=pure?undefined:archiveAuth(prefix?prefix.memoryArchive:snapshotArchive(data,session.id,question.content,recent,[],p.pinned,p.retrieval==='all'))
@@ -51,5 +53,5 @@ export const previewContextRequest=(session:Session,question:UserMessage,model:C
   const rounds=getContextRounds(visible),excludedCount=rounds.filter(([u])=>excluded.has(u.id)).length,compressed=rounds.filter(([u])=>!excluded.has(u.id)&&covered.has(u.id)).length
   const unsent=rounds.length-excludedCount-compressed-live.length
   const evidence=windowEvidence(body,measureRequest(body,built.parts),requestFiles(visible,question),windowConfig(p,data.enabled,session.compactionRecallEnabled!==false,activeMemoryLibraries(data,session.id)))
-  return {body,evidence,parts:built.parts,total:rounds.length,live:live.length,compressed,excluded:excludedCount,unsent,recall:currentRecall?.length??0,smart:!pure&&!prefix&&p.retrieval==='smart',pending:!pure&&!manual&&manualRounds(afterAuto,session).length>0,rawCovered:compression.sourceRaw}
+  return {body,evidence,parts:built.parts,total:rounds.length,live:live.length,compressed,excluded:excludedCount,unsent,recall:currentRecall?.length??0,smart:!pure&&!prefix&&(p.retrieval==='smart'||p.semantic===true),pending:!pure&&!manual&&manualRounds(afterAuto,session).length>0,rawCovered:compression.sourceRaw}
 }

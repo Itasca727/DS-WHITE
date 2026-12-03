@@ -1,3 +1,4 @@
+import type { MemoryMeta } from '../memoryV14.js'
 // WHITE Pro 13.1 — source-linked review jobs. Drafts never enter request assembly.
 import { canCompactRound, compactionRoundTokens,compactionSourceMark,validCompaction,validManualCompaction,withoutCompacted,reviewTextIssue,reviewedBlock } from './compaction.js'
 import { getContextRounds,getReplyText } from './reply.js'
@@ -7,7 +8,7 @@ import type { AssistantMessage,Compaction,CompactionBlock,CompactionProfile,Mess
 export type ReviewMode='manual'|'hybrid'|'auto'
 export type ReviewState='queued'|'skipped'|'running'|'draft'|'accepted'|'kept'|'failed'|'applied'
 export type ReviewRef={userId:string;replyId:string;mark:string;index:number}
-export type ReviewGroup={id:string;refs:ReviewRef[];before:number;short:boolean;eligible:boolean;state:ReviewState;reason?:string;draft?:string;originalDraft?:string;issue?:string;interrupted?:boolean}
+export type ReviewGroup={id:string;refs:ReviewRef[];before:number;short:boolean;eligible:boolean;state:ReviewState;reason?:string;draft?:string;originalDraft?:string;issue?:string;interrupted?:boolean;meta?:MemoryMeta;libraryId?:string}
 export type ReviewJob={id:string;source:'manual'|'auto';mode:ReviewMode;profile:CompactionProfile;groups:ReviewGroup[];createdAt:number;calls:number;elapsed:number;lastRunMs?:number;lastRunDone?:number}
 export type ReviewRound=[UserMessage,AssistantMessage]
 export const reviewMode=(s?:Session):ReviewMode=>s?.reviewModeV131==='auto'||s?.reviewModeV131==='hybrid'?s.reviewModeV131:'manual'
@@ -63,7 +64,7 @@ export function splitReviewGroup(job:ReviewJob,group:ReviewGroup,rounds:ReviewRo
   return {...job,groups:job.groups.flatMap(g=>g.id===group.id?split:[g])}
 }
 export const reviewAutomaticApproval=(mode:ReviewMode,g:ReviewGroup,rounds:ReviewRound[],profile:CompactionProfile)=>{
-  if(mode==='manual'||g.interrupted||!g.draft||reviewTextIssue(g.draft,rounds,profile))return false
+  if(mode==='manual'||g.issue||g.interrupted||!g.draft||reviewTextIssue(g.draft,rounds,profile))return false
   // Hybrid is conservative: short exchanges, low savings and abnormal output all wait for approval.
   return mode==='auto'||(!rounds.some(r=>r[0].content.length<=80||getReplyText(r[1]).length<=80)&&g.before-estimateTokens(g.draft)>=Math.max(128,g.before*.30))
 }
@@ -78,14 +79,14 @@ export const acceptedReviewBlocks=(job:ReviewJob,session:Session,history:Message
   for(const group of job.groups){if(group.state!=='accepted'||(only&&!only.has(group.id)))continue
     const rounds=eligibleReviewRounds(group,session,history)
     if(!rounds||!group.draft||group.interrupted)throw new Error('原文或权限已变化，不能应用此批')
-    blocks.push(reviewedBlock(group.draft,rounds,job.profile));groupIds.push(group.id)
+    blocks.push({...reviewedBlock(group.draft,rounds,job.profile),memoryKey:`${job.id}:${group.id}`});groupIds.push(group.id)
   }
   return {blocks,groupIds}
 }
 export type ReviewProgress={stage:'request'|'validation'|'saving';group:string;chars:number;started:number;runStarted:number;processed:number;runTotal:number}
 /** Orchestration is injected for deterministic tests; no simulated time advances the counters. */
-export async function runReviewGroups(job:ReviewJob,signal:AbortSignal,options:{resolve:(g:ReviewGroup)=>ReviewRound[]|undefined;generate:(g:ReviewGroup,r:ReviewRound[],take:()=>void,progress:(stage:'request'|'validation',chars:number)=>void)=>Promise<{text:string;issue?:string;interrupted?:boolean}>;save:(job:ReviewJob)=>Promise<void>;progress:(p:ReviewProgress|undefined)=>void;limit?:number;now?:()=>number}):Promise<ReviewJob>{
-  const now=options.now??Date.now,runStarted=now(),limit=options.limit??48
+export async function runReviewGroups(job:ReviewJob,signal:AbortSignal,options:{resolve:(g:ReviewGroup)=>ReviewRound[]|undefined;generate:(g:ReviewGroup,r:ReviewRound[],take:()=>void,progress:(stage:'request'|'validation',chars:number)=>void)=>Promise<{text:string;meta?:MemoryMeta;issue?:string;interrupted?:boolean}>;save:(job:ReviewJob)=>Promise<void>;progress:(p:ReviewProgress|undefined)=>void;limit?:number;now?:()=>number}):Promise<ReviewJob>{
+  const now=options.now??Date.now,runStarted=now(),limit=options.limit??(job.calls===0?2:12)
   let calls=0,processed=0,consecutive=0
   let current={...job,groups:job.groups.map(g=>g.state==='running'?{...g,state:'queued' as const}:g)}
   const queue=current.groups.filter(g=>g.state==='queued'),runTotal=queue.length
@@ -98,7 +99,7 @@ export async function runReviewGroups(job:ReviewJob,signal:AbortSignal,options:{
       const started=now();let last=0
       const emit=(stage:ReviewProgress['stage'],chars:number,force=false)=>{if(force||now()-last>=200){last=now();options.progress({stage,group:group.id,chars,started,runStarted,processed,runTotal})}}
       await update({...group,state:'running',reason:undefined});emit('request',0,true)
-      let result:{text:string;issue?:string;interrupted?:boolean}
+      let result:{text:string;meta?:MemoryMeta;issue?:string;interrupted?:boolean}
       try{
         result=await options.generate(group,rounds,()=>{signal.throwIfAborted();if(calls>=limit)throw new CompressionCallLimit();calls++},(s,n)=>emit(s,n))
         signal.throwIfAborted()
@@ -107,9 +108,9 @@ export async function runReviewGroups(job:ReviewJob,signal:AbortSignal,options:{
         processed++;consecutive++;await update({...group,state:'failed',reason:'整理请求失败',interrupted:true});continue
       }
       processed++
-      const next:ReviewGroup={...group,state:result.interrupted?'failed':'draft',draft:result.text,originalDraft:result.text,issue:result.issue,reason:result.issue,interrupted:result.interrupted}
+      const next:ReviewGroup={...group,state:result.interrupted?'failed':'draft',draft:result.text,originalDraft:result.text,issue:result.issue,reason:result.issue,interrupted:result.interrupted,meta:result.meta??group.meta}
       if(reviewAutomaticApproval(job.mode,next,rounds,job.profile))next.state='accepted'
-      consecutive=result.interrupted?consecutive+1:0
+      consecutive=result.interrupted||result.issue?consecutive+1:0
       emit('saving',result.text.length,true);await update(next)
     }
     return current

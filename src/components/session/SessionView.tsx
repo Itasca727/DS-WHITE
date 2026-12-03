@@ -1,3 +1,4 @@
+import './WhiteV14.css'
 // WHITE V11 source upgrade
 import clsx from 'clsx'
 import { useEffect, useState } from 'react'
@@ -40,6 +41,7 @@ export const SessionView = ({
   const isMobile = useIsMobile()
   const title = session.title || t('untitledChat')
   const [contextOpen, setContextOpen] = useState(false)
+  const [memoryMenu,setMemoryMenu]=useState(false)
   const [cacheOpen, setCacheOpen] = useState(false)
   const {records,enabled,autoCheck,threshold,minTokens}=useCacheDiagnostics()
   const alert=enabled&&autoCheck?cacheAlert(records,session.id,threshold,minTokens):undefined
@@ -52,7 +54,7 @@ export const SessionView = ({
   return (
     <div className={styles.view}>
       {isMobile ? (
-        <MobileHeader title={title} onContext={() => setContextOpen(true)} />
+        <MobileHeader title={title} onContext={() => setMemoryMenu(v=>!v)} />
       ) : (
         <div className={styles.header}>
           <div className={clsx(styles.title, siderCollapsed && styles.withCollapsedSider)}>
@@ -61,13 +63,14 @@ export const SessionView = ({
           <button
             className={styles.contextButton}
             type="button"
-            onClick={() => setContextOpen(true)}
+            onClick={() => setMemoryMenu(v=>!v)}
           >
             <IconDataOutline16 />
-            {t('contextManagerButton')}
+            记忆管理
           </button>
         </div>
       )}
+      {memoryMenu&&<><button type="button" className="w14-menu-scrim" aria-label="关闭记忆管理菜单" onClick={()=>setMemoryMenu(false)}/><div className="w14-menu" role="group" aria-label="记忆管理"><button type="button" onClick={()=>{setMemoryMenu(false);setContextOpen(true)}}>上下文管理</button><button type="button" onClick={()=>{setMemoryMenu(false);setMemoryOpen(true)}}>长期记忆库</button><button type="button" onClick={()=>{setMemoryMenu(false);setFavoritesOpen(true)}}>我的收藏</button></div></>}
       <MessageList
         session={session}
         streaming={streaming}
@@ -81,7 +84,7 @@ export const SessionView = ({
                 <ChatInput sessionId={session.id} />
                 <div className={styles.inputFoot}>
                   <span className={styles.caveat}>{t('contentCaveat')}</span>
-                  <button type="button" className={styles.cacheButton} onClick={() => setCacheOpen(true)} aria-label="打开缓存诊断"><CacheBadge rate={actualRate} /><span>{alert?'⚠ 缓存诊断':'诊断'}</span></button>
+                  <button type="button" className={styles.cacheButton} onClick={() => setCacheOpen(true)} aria-label="打开缓存诊断"><CacheBadge rate={actualRate} /><span className="w14-diagnostic">{alert?"诊断 · !":"诊断"}</span></button>
                 </div>
               </div>
             )}
@@ -90,7 +93,7 @@ export const SessionView = ({
       />
       {cacheOpen && <CacheDiagnosticsDialog sessionId={session.id} onClose={() => setCacheOpen(false)} />}
       {contextOpen && (
-        <ContextPanel session={session} onClose={() => setContextOpen(false)} onMemory={() => { setContextOpen(false); setMemoryOpen(true) }} onFavorites={() => { setContextOpen(false); setFavoritesOpen(true) }} />
+        <ContextPanel session={session} onClose={() => setContextOpen(false)} />
       )}
       {favoritesOpen && <FavoritesDialog onClose={() => setFavoritesOpen(false)} />}
       {memoryOpen && <MemoryLibraryDialog onClose={() => setMemoryOpen(false)} />}

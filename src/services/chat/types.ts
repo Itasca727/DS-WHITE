@@ -91,7 +91,7 @@ export type AssistantMessage = MessageBranch & {
   /** V9 fixed-memory additions, preserved with this response version. */
   memoryFixed?: {id:string;text:string;tier:MemoryTier;libraryId:string;scope:string}[]
   /** 本轮实际组装的固定记忆及检索诊断；只保存在本地，不发送此记录。 */
-  memoryTrace?: { injection:InjectionMode; retrieval:RetrievalMode; fixed:{id:string;text:string;tier:string;scope?:string}[]; notes:string[]; calls:number; summaryChars:number }
+  memoryTrace?: { injection:InjectionMode; retrieval:RetrievalMode; fixed:{id:string;text:string;tier:string;scope?:string}[]; notes:string[]; calls:number; summaryChars:number; reused?:{id:string;text:string;tier:string;scope?:string}[]; selection?:'success'|'failed'|'partial' }
   /** 当时发送的被压缩原文片段，随回答版本固定。 */
   compactionRecall?: CompactionRecallSnapshot[]
   /** 是否允许作为续写前缀；仍需满足回复状态与内容限制。 */
@@ -176,7 +176,7 @@ export type Session = {
 export type CompactionRecallSnapshot = { userId: string; replyId: string; sourceMark: string; start: number; text: string }
 export type CompactionProfile = 'detail' | 'balanced'
 export type CompactionVersion = { createdAt: number; label: string; auto?: Compaction; manual?: Compaction }
-export type CompactionBlock = { text: string; msgIds: string[]; replyIds: string[]; sourceMarks: string[]; coveredTokens: number; createdAt: number; event?:{version:1;from:number;to:number} }
+export type CompactionBlock = { text: string; msgIds: string[]; replyIds: string[]; sourceMarks: string[]; coveredTokens: number; createdAt: number; event?:{version:1;from:number;to:number}; memoryKey?:string }
 export type Compaction = {
   /** V5 分批摘要，旧版本没有此字段，因此需要重新整理。 */
   blocks?: CompactionBlock[]

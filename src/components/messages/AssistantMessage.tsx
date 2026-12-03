@@ -1,3 +1,4 @@
+import { MemoryTraceV14 } from './MemoryTraceV14.js'
 import { useFavorites, toggleFavorite } from '../../services/favorites.js'
 import { showToast } from '../base/toastState.js'
 import { useTranslate } from '../../i18n/index.js'
@@ -150,15 +151,7 @@ export const AssistantMessage = memo(function AssistantMessage({
           </span>
         </div>
       ) : null}
-      {!streaming && message.memoryTrace && <details style={{fontSize:12,margin:'8px 0',overflowWrap:'anywhere'}}>
-        <summary>记忆调用 · {message.memoryTrace.fixed.length+(message.memoryArchive?.entries.length??0)+(message.compactionRecall?.length??0)} 条（本轮新增/固定）</summary>
-        <div style={{whiteSpace:'pre-wrap'}}>注入：{({standard:'标准',natural:'自然人格',pure:'纯净'})[message.memoryTrace.injection]}；检索：{message.memoryTrace.retrieval==='smart'?'官方 API 筛选':message.memoryTrace.retrieval==='all'?'尽量全量':'本地'}；额外筛选请求 {message.memoryTrace.calls} 次；压缩摘要 {message.memoryTrace.summaryChars} 字符。</div>
-        <small>以下是本轮组装请求的资料快照，不代表模型一定采用，也不含历史轮次重复回传的所有快照。失败的回答可能未成功送达服务端。</small>
-        {message.memoryTrace.notes.map((note,i)=><div key={i}>{note}</div>)}
-        {message.memoryTrace.fixed.map(item=><details key={item.id}><summary>{item.scope?item.scope+' · ':''}固定 · {item.tier==='core'?'核心人设':item.tier==='persona'?'人格原文':'重要记忆'}</summary><div style={{whiteSpace:'pre-wrap'}}>{item.text}</div></details>)}
-        {message.memoryArchive?.entries.map(item=><details key={item.id}><summary>{item.scope?item.scope+' · ':''}{item.tier==='persona'?'人格原文':'历史档案'} · {item.reason??'历史快照'}</summary><div style={{whiteSpace:'pre-wrap'}}>{item.text}</div></details>)}
-        {message.compactionRecall?.map(item=><details key={item.userId}><summary>压缩原文召回</summary><div style={{whiteSpace:'pre-wrap'}}>{item.text}</div></details>)}
-      </details>}
+      {!streaming&&message.memoryTrace&&<MemoryTraceV14 message={message}/>}
       {streaming ? null : (
         <div className={styles.bottom}>
           <BranchSwitcher versions={versions} disabled={busy} onSelect={onSelectVersion} />
