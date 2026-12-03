@@ -1,6 +1,6 @@
 import { assessWindow } from '../../services/api/windowBudget.js'
 import { canContinueReply } from '../../services/chat/reply.js'
-import './WhiteV12.css'
+import './WhiteV131.css'
 import { useEffect,useMemo,useState } from 'react'
 import { useCacheDiagnostics,previewCachePrediction,cacheAlert } from '../../services/api/cacheDiagnostics.js'
 import { measureRequest,errorPercent,CONTEXT_LIMIT,OUTPUT_ALLOWANCE,type Prediction } from '../../services/api/requestBudget.js'
@@ -41,40 +41,36 @@ export const ContextAccountingPanel=({session}:{session:Session})=>{
   const actual=last?.usage?.prompt_tokens,err=last?.estimatedInput!==undefined&&actual!==undefined&&!last.runtimeTools?errorPercent(last.estimatedInput,actual):undefined
   const ratio=estimate.estimated/CONTEXT_LIMIT,level=estimate.high+OUTPUT_ALLOWANCE>CONTEXT_LIMIT?'danger':ratio>.7?'warn':'normal'
   const alert=enabled&&autoCheck?cacheAlert(records,session.id,threshold,minTokens):undefined
-  return <section className={styles.card}>
-    <div className={styles.label}>{continuing&&canPreviewContinuation?'续写输入 · 本地预估':'下一轮输入 · 本地预估'}</div>
-    {canPreviewContinuation&&<label className={styles.stackNote}><input type="checkbox" checked={continuing} onChange={e=>setContinuing(e.target.checked)}/> 预览续写最后一条回复</label>}
+  const left=Math.max(0,CONTEXT_LIMIT-estimate.high-OUTPUT_ALLOWANCE)
+  const hit=actual&&last?.usage?pct(last.usage.prompt_cache_hit_tokens/actual*100):'—'
+  const metric=(label:string,value:string|number)=><div key={label}><small>{label}</small><strong>{value}</strong></div>
+  return <section className={styles.card+' w131-account'}>
+    <div className="w131-head"><span className={styles.label}>{continuing&&canPreviewContinuation?'续写预估':'下一轮输入预估'}</span><small>{preview.body.model}</small></div>
     <div className={styles.big}><span className={styles.bigNumber}>{fmt(estimate.estimated)}</span><span className={styles.bigUnit}>tokens</span></div>
     <div className={styles.meter}><div className={styles.meterFill+' '+styles[`meter_${level}`]} style={{width:`${Math.min(100,Math.max(0,ratio*100))}%`}}/></div>
-    <div className={styles.meterLegend}><span>预计输入 {pct(ratio*100)} / 1M</span><span>{preview.body.model}</span></div>
-    <div className={styles.tags}><span className={styles.tag}>原文 {preview.live} 轮</span><span className={styles.tag+' '+styles.tagAccent}>归档 {preview.compressed} 轮</span><span className={styles.tag}>排除 {preview.excluded} 轮</span></div>
-    <div className="white-v12-metrics"><div><small>上轮真实输入</small><strong>{actual===undefined?'—':fmt(actual)}</strong></div><div><small>真实缓存命中</small><strong>{actual&&last?.usage?pct(last.usage.prompt_cache_hit_tokens/actual*100):'—'}</strong></div></div>
-    {alert&&<p role="alert" className={styles.stackNote}>缓存连续低命中，请查看诊断。</p>}
-    {preview.pending&&<p className={styles.stackNote}>有待整理历史 · 仍按原文估算</p>}
-    {(level==='danger'||budget.attachments>0||budget.opaque>0)&&<p role="alert" className={styles.stackNote}>{level==='danger'?'接近规划容量上限。':'含附件或不可见工具内容。'} 请展开详细用量确认；估算并非硬上限。</p>}
-    <details className="white-v12-fold"><summary>详细用量与预测</summary>
-    <div className={styles.stackNote}>窗口风险预算 {fmt(estimate.high)} · 输出规划预留 {fmt(OUTPUT_ALLOWANCE)} · 预留后剩余 {fmt(Math.max(0,CONTEXT_LIMIT-estimate.high-OUTPUT_ALLOWANCE))}（非保证上限）</div>
-    <div className={styles.stackNote}>{estimate.calibrated?`已用 ${estimate.samples} 个同会话、模型、语言类型、记忆配置样本校准，系数 ${estimate.factor.toFixed(3)}`:`未校准：可用样本 ${estimate.samples}，至少需要 3 个同组纯文本完整请求。`}</div>
-    {(budget.attachments>0||budget.opaque>0)&&<p role="alert" className={styles.stackNote}>图片 {estimate.images} · 文档 {estimate.documents} · 历史网页 {estimate.webpages}。不可见开销估算 {fmt(estimate.opaqueEstimate)}，风险参考 {fmt(estimate.opaqueHigh)}。已匹配历史输入 {estimate.matched} 项{estimate.legacy?'（另参考旧版非工具真实用量）':''}。文档解析与密文长度均不能精确分词。</p>}
-    {preview.smart&&<p className={styles.stackNote}>智能检索尚未真正运行：本地预览不包含本轮 AI 语义筛选新增结果。</p>}
-    {preview.pending&&<p className={styles.stackNote}>手动摘要尚未完成；现在仍按原文估算。自动压缩也可能在发送时改变输入。</p>}
-    <div className={styles.resultText}><strong>未校准的输入组成（近似 Token）</strong>
-      <div>原文、基础 system 等 {fmt(budget.conversation)}</div><div>压缩摘要 {fmt(budget.summary)} · 长期记忆 {fmt(budget.memory-budget.recall)} · 原文召回 {fmt(budget.recall)}</div><div>提醒 {fmt(budget.reminders)} · 工具声明及协议 {fmt(budget.tools+budget.protocol)} · V13 附件／网页估算 {fmt(estimate.opaqueEstimate)}</div>
-      <div>当前分支有效问答 {preview.total} 轮：原文 {preview.live} · 已压缩 {preview.compressed} · 排除 {preview.excluded} · 无可发送内容 {preview.unsent}。</div><div>预计额外召回 {preview.recall} 个片段（重叠统计）。</div>
-      {preview.compressed>0&&<div>已压缩原文正文约 {fmt(preview.rawCovered)} → 当前摘要约 {fmt(budget.summary)}；不等于实际节省量。</div>}
-    </div>
-    <div className={styles.resultText}><strong>上次完成请求（当前分支优先，旧记录可能未标记回复）</strong>
-      {actual!==undefined&&last?.usage?<>{last.firstInputTokens!==undefined&&<div>首步真实输入 {fmt(last.firstInputTokens)}（窗口参考；不与最终 usage 相加）</div>}<div>API 计费输入 {fmt(actual)} · 命中 {fmt(last.usage.prompt_cache_hit_tokens)} · 实际命中率 {actual?pct(last.usage.prompt_cache_hit_tokens/actual*100):'—'}</div><div>{last.runtimeTools?'实际有联网/工具步骤，usage 是累计计费，不是单步窗口占用。':last.runtimeTools===undefined?'旧记录未识别工具步骤，不用于校准。':last.budget?.title?'含自动标题，真实单步占用未确认。':`输入占窗口参考 ${pct(actual/CONTEXT_LIMIT*100)}`}</div>{last.outputTokens!==undefined&&<div>API 输出 {fmt(last.outputTokens)}（不是下轮一定回传的文本）</div>}{err!==undefined&&last.runtimeTools===false&&<div>当时发送前估算 {fmt(last.estimatedInput!)} · 相对误差 {err>=0?'+':''}{pct(err)}</div>}{last.cachePrediction?.predictedRate!==undefined&&actual>0&&<div>当时缓存预测 {pct(last.cachePrediction.predictedRate)} · 预测偏差 { (last.cachePrediction.predictedRate-last.usage.prompt_cache_hit_tokens/actual*100).toFixed(1)} 个百分点</div>}</>:<div>暂无完成请求的 API 用量；聊天后自动记录。</div>}
-    </div>
-    <div className={styles.resultText}><strong>压缩用量记录（最近 120 条诊断记录范围）</strong>
-      {summaryRows.length?<div>已记录压缩请求 {summaryRows.length} 次 · API 输入 {fmt(summaryInput)} · 输出 {fmt(summaryOutput)} tokens；未估算实际扣费金额。</div>:<div>暂无本会话带归属的压缩用量。旧版记录不会被追溯修改。</div>}
-      {changedCompression&&last?.usage&&previous?.usage?<div>压缩轮数增加后，两次相邻普通请求的真实输入 {fmt(previous.usage.prompt_tokens)} → {fmt(last.usage.prompt_tokens)}，净变化 {fmt(last.usage.prompt_tokens-previous.usage.prompt_tokens)} tokens（也包含新对话和记忆变化，不是纯压缩节省）。</div>:<div>暂无可比较的压缩前后普通请求；不虚构实际节省量。</div>}
-    </div>
-    <div className={styles.resultText}><strong>下一轮缓存预测（非保证）</strong>
-      {prediction?<><div>可复用整消息前缀估算 {pct(prediction.prefixShare)}</div><div>{prediction.predictedRate===undefined?'实际命中率预测样本不足或间隔过长':`经验预测 ${pct(prediction.predictedRate)}（${prediction.samples} 个本会话同配置样本）`}</div></>:<div>暂无可比较请求、参数变化、附件/工具内容不透明或诊断关闭。</div>}
-      {alert&&<p role="alert">连续低命中：最近 3 次符合告警条件，请打开缓存诊断。</p>}
-    </div>
-    <p className={styles.stackNote}>客户端近似分词；实际 tokenizer、服务端模板、工具结果和文档解析不可完全离线获知。下一轮预览不发送任何请求，不花 API 额度。</p>
+    <div className={styles.meterLegend}><span>已用 {pct(ratio*100)}</span><span>1M</span></div>
+    <div className="w131-metrics">{metric('原文轮次',preview.live)}{metric('归档轮次',preview.compressed)}{metric('排除轮次',preview.excluded)}</div>
+    <div className="w131-divider"/>
+    <div className="w131-head"><b>上次真实请求</b>{alert&&<small role="alert">低命中</small>}</div>
+    <div className="w131-metrics">{metric('计费输入',actual===undefined?'—':fmt(actual))}{metric('缓存命中',last?.usage?fmt(last.usage.prompt_cache_hit_tokens):'—')}{metric('命中率',hit)}</div>
+    <div className="w131-head"><b>窗口风险</b><span className={level==='danger'?'w131-warning':'w131-muted'}>{level==='danger'?'接近上限':level==='warn'?'注意':'正常'}</span></div>
+    <div className="w131-metrics">{metric('保守预算',fmt(estimate.high))}{metric('输出预留',fmt(OUTPUT_ALLOWANCE))}{metric('预计剩余',fmt(left))}</div>
+    <progress aria-label="风险预算" max={CONTEXT_LIMIT} value={Math.min(CONTEXT_LIMIT,estimate.high+OUTPUT_ALLOWANCE)}/>
+    {canPreviewContinuation&&<label className="w131-check"><input type="checkbox" checked={continuing} onChange={e=>setContinuing(e.target.checked)}/> 续写预览</label>}
+    <div className="w131-actions">{preview.pending&&<small>待整理 · 原文计量</small>}{preview.smart&&<small>智能检索未执行</small>}{(budget.attachments>0||budget.opaque>0)&&<small>含不透明输入</small>}</div>
+    <details className="w131-library"><summary>用量明细</summary>
+      <div className="w131-head"><b>输入构成</b><small>未校准估算</small></div>
+      <div className="w131-breakdown">{[['原文 / system',budget.conversation],['摘要',budget.summary],['长期记忆',budget.memory-budget.recall],['原文召回',budget.recall],['提醒',budget.reminders],['工具 / 协议',budget.tools+budget.protocol],['附件 / 网页',estimate.opaqueEstimate]].map(([name,n])=><div key={String(name)}><span>{name}</span><b>{fmt(Number(n))}</b><progress max={Math.max(1,budget.raw,Number(n))} value={Math.max(0,Number(n))}/></div>)}</div>
+      <div className="w131-metrics">{metric('有效轮次',preview.total)}{metric('未发送',preview.unsent)}{metric('召回片段',preview.recall)}</div>
+      {preview.compressed>0&&<div className="w131-head"><small>归档原文 → 摘要</small><b>{fmt(preview.rawCovered)} → {fmt(budget.summary)} t</b></div>}
+      <div className="w131-head"><b>校准</b><small>{estimate.calibrated?'已校准':'未校准'}</small></div>
+      <div className="w131-metrics">{metric('样本',estimate.samples)}{metric('系数',estimate.factor.toFixed(3))}{metric('上轮误差',err===undefined?'—':pct(err))}</div>
+      {(budget.attachments>0||budget.opaque>0)&&<><div className="w131-head"><b>不透明输入</b><small>{estimate.legacy?'含旧用量参考':'风险估算'}</small></div><div className="w131-metrics">{metric('图片',estimate.images)}{metric('文档',estimate.documents)}{metric('历史网页',estimate.webpages)}{metric('估算',fmt(estimate.opaqueEstimate))}{metric('风险',fmt(estimate.opaqueHigh))}{metric('历史匹配',estimate.matched)}</div></>}
+      <div className="w131-head"><b>上轮用量</b><small>{last?.runtimeTools?'累计计费':last?.runtimeTools===undefined?'工具未知':last.budget?.title?'含标题':'普通请求'}</small></div>
+      <div className="w131-metrics">{metric('首步输入',last?.firstInputTokens===undefined?'—':fmt(last.firstInputTokens))}{metric('未命中',last?.usage?fmt(last.usage.prompt_cache_miss_tokens):'—')}{metric('输出',last?.outputTokens===undefined?'—':fmt(last.outputTokens))}{metric('发送前估算',last?.estimatedInput===undefined?'—':fmt(last.estimatedInput))}{metric('窗口参考',actual!==undefined&&last?.runtimeTools===false&&!last.budget?.title?pct(actual/CONTEXT_LIMIT*100):'—')}{metric('预测偏差',last?.cachePrediction?.predictedRate!==undefined&&actual?(last.cachePrediction.predictedRate-last.usage!.prompt_cache_hit_tokens/actual*100).toFixed(1)+' pp':'—')}</div>
+      <div className="w131-head"><b>整理用量</b><small>最近 120 条记录</small></div><div className="w131-metrics">{metric('请求',summaryRows.length)}{metric('输入',fmt(summaryInput))}{metric('输出',fmt(summaryOutput))}</div>
+      {changedCompression&&last?.usage&&previous?.usage&&<div className="w131-head"><small>相邻输入变化</small><b>{fmt(previous.usage.prompt_tokens)} → {fmt(last.usage.prompt_tokens)}</b></div>}
+      <div className="w131-head"><b>缓存预测</b><small>非保证</small></div><div className="w131-metrics">{metric('可复用前缀',prediction?pct(prediction.prefixShare):'—')}{metric('预测命中',prediction?.predictedRate===undefined?'—':pct(prediction.predictedRate))}{metric('样本',prediction?.samples??0)}</div>
     </details>
   </section>
 }

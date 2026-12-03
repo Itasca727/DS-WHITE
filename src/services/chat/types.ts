@@ -167,6 +167,8 @@ export type Session = {
   compactionVersions?: CompactionVersion[]
   /** V12 numeric last-job status, no raw text or API error body. */
   manualPendingV12?: boolean
+  reviewModeV131?: import('./reviewCompaction.js').ReviewMode
+  reviewJobV131?: import('./reviewCompaction.js').ReviewJob
   compactionNotice?: {at:number;saved:number;kept:number;failed:number;deferred:number;calls:number;reasons:string[]}
 }
 

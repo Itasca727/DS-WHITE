@@ -1,5 +1,7 @@
 // WHITE V11 source upgrade
 import { create } from 'zustand'
+import { makeReviewJob,chooseReviewGroup,splitReviewGroup,eligibleReviewRounds,acceptedReviewBlocks,mergeReviewBlocks,reviewCounts,runReviewGroups,type ReviewJob,type ReviewMode,type ReviewProgress } from './reviewCompaction.js'
+import { generateReviewText,reviewTextIssue } from './compaction.js'
 import { buildAccountedRequest,previewContextRequest,compressedSourceStats } from './contextPreview.js'
 import { measureRequest } from '../api/requestBudget.js'
 import { assessWindow,windowEvidence,windowConfig,requestFiles } from '../api/windowBudget.js'
@@ -20,15 +22,11 @@ import * as db from './db.js'
 import { deleteRoundsFromSession } from './deleteRounds.js'
 import {
   compactionSystem,
-  compactionProfile,
   getCompactionTrigger,
   pickRoundsToCompact,
-  attemptCompaction,
   validCompaction,
   validManualCompaction,
-  manualRounds,
   canCompactRound,
-  validateCompaction,
   withoutCompacted,
 } from './compaction.js'
 import {
@@ -39,7 +37,7 @@ import {
   prepareDraftMessage,
 } from './drafts.js'
 import { createLatestReminder } from './latestReminder.js'
-import { appendCompactionVersion, compressionFields, rollbackCompactionVersion, restoreAllCompaction, restoreCompactionBlock } from './compactionVersions.js'
+import { applyCompactionVersion, appendCompactionVersion, compressionFields, rollbackCompactionVersion, restoreAllCompaction, restoreCompactionBlock } from './compactionVersions.js'
 import {
   applyEvent,
   canContinueReply,
@@ -55,7 +53,6 @@ import {
 import {
   toSessionSummary,
   type AssistantMessage,
-  type Compaction,
   type FileAttachment,
   type Message,
   type Session,
@@ -113,6 +110,7 @@ type ChatState = {
   contextDebug: Record<string, ContextDebug>
   /** 正在整理更早记忆（自动压缩）的会话 */
   compacting: Record<string, boolean>
+  reviewProgressV131: Record<string,ReviewProgress|undefined>
   /** 搜索结果点进来时要定位到的消息；对话列表消费后清空 */
   jumpTarget: { sessionId: string; messageId: string; nonce: number } | null
 }
@@ -149,6 +147,7 @@ export const useChatStore = create<ChatState>(() => ({
   streaming: {},
   contextDebug: {},
   compacting: {},
+  reviewProgressV131: {},
   jumpTarget: null,
 }))
 
@@ -581,7 +580,7 @@ export const newChat = () => {
 
 /** 单窗口上下文管理：设置某条用户消息是否排除出下一次请求上下文。 */
 export const setContextExcluded = (id: string, userId: string, excluded: boolean) => {
-  if (get().importingHistory || deletingSessions.has(id)) {
+  if (get().importingHistory || deletingSessions.has(id) || get().compacting[id]) {
     return
   }
   const session = getSession(id)
@@ -599,7 +598,7 @@ export const setContextExcluded = (id: string, userId: string, excluded: boolean
 }
 
 export const setContextExcludedMany = (id: string, userIds: string[], excluded: boolean) => {
-  if (get().importingHistory || deletingSessions.has(id)) {
+  if (get().importingHistory || deletingSessions.has(id) || get().compacting[id]) {
     return
   }
   const session = getSession(id)
@@ -621,7 +620,7 @@ export const setContextExcludedMany = (id: string, userIds: string[], excluded: 
 /** 上下文管理：把最早 N 轮压成摘要；传 0 清除。 */
 /** 上下文管理：一次把排除名单换成给定的这些（「最近 N 轮」用），只更新、只存一次。 */
 export const setContextExcludedExact = (id: string, userIds: string[]) => {
-  if (get().importingHistory || deletingSessions.has(id)) {
+  if (get().importingHistory || deletingSessions.has(id) || get().compacting[id]) {
     return
   }
   if (!getSession(id)) {
@@ -667,36 +666,148 @@ export const setCompactionPaused = (id:string, paused:boolean) => {
   updateSession(id,s=>({...s,compactionPaused:paused}));persist(id)
 }
 /** Only compression metadata changes. The version is checked against the current visible branch. */
-export const restoreCompression = async (id:string, action:{kind:'version';index:number}|{kind:'all'}|{kind:'block';source:'auto'|'manual';index:number}) => {
+export const restoreCompression = async (id:string, action:{kind:'version';index:number}|{kind:'all'}|{kind:'manual'}|{kind:'block';source:'auto'|'manual';index:number}) => {
   const session=getSession(id)
   if(get().importingHistory || deletingSessions.has(id) || getStreamController(id) || !session)throw new Error('请先结束当前生成或导入任务')
   const history=getVisibleMessages(session)
-  const next=action.kind==='version'?rollbackCompactionVersion(session,action.index,history):action.kind==='all'?restoreAllCompaction(session,history):restoreCompactionBlock(session,action.source,action.index,history)
+  const next=action.kind==='version'?rollbackCompactionVersion(session,action.index,history):action.kind==='all'?restoreAllCompaction(session,history):action.kind==='manual'?{...applyCompactionVersion(session,{createdAt:Date.now(),label:'恢复手动原文',auto:session.compaction},history),compactionVersions:appendCompactionVersion(session,'恢复手动原文前')}:restoreCompactionBlock(session,action.source,action.index,history)
   const previousFields=compressionFields(session)
-  updateSession(id,s=>({...s,...compressionFields(next)}))
+  const priorReview=session.reviewJobV131
+  const restoredIds=new Set([...(next.compaction?.msgIds??[]),...(next.manualCompaction?.msgIds??[])])
+  const review=priorReview?{...priorReview,groups:priorReview.groups.map(g=>(action.kind==='all'&&g.eligible||g.state==='applied'&&g.refs.some(r=>!restoredIds.has(r.userId)))?{...g,state:'kept' as const,reason:'已恢复原文'}:g)}:undefined
+  updateSession(id,s=>({...s,...compressionFields(next),reviewJobV131:review}))
   await persist(id)
   if(get().sessionSaveErrors[id] || !getSession(id)) {
-    updateSession(id,s=>({...s,...previousFields}))
+    updateSession(id,s=>({...s,...previousFields,reviewJobV131:priorReview}))
     throw new Error('回退保存失败，请检查本地存储空间')
   }
 }
-const saveSafeCompaction = async (sessionId:string, field:'compaction'|'manualCompaction', next:Compaction|undefined, signal:AbortSignal,notice:NonNullable<Session['compactionNotice']>) => {
-  signal.throwIfAborted()
-  const current=getSession(sessionId)
-  if(!current || (next&&validateCompaction(next,getVisibleMessages(current),current)?.msgIds.length!==next.msgIds.length))
-    throw new Error('压缩期间对话或保护设置已变化，原文未移出，请重新尝试')
-  const old=compressionFields(current)
-  updateSession(sessionId,session=>({...session,[field]:next,compactionNotice:notice,
-    ...(field==='manualCompaction'?{contextCompress:next?.msgIds.length??0,safeManualRequested:!!next?.msgIds.length,manualPendingV12:false,manualTargetIds:next?.msgIds??[],manualTargetReplyIds:next?.blocks?.flatMap(b=>b.replyIds)??[]}:{}),
-    ...(field==='compaction'&&(notice.kept||notice.failed||notice.deferred)?{compactionPaused:true}:{}),
-    compactionVersions:appendCompactionVersion(session,field==='compaction'?'自动压缩前':'手动压缩前')}))
-  await persist(sessionId)
-  if(get().sessionSaveErrors[sessionId] || !getSession(sessionId)) {
-    updateSession(sessionId,session=>({...session,...old}))
-    throw new Error('压缩摘要本地保存失败，原文未移出')
-  }
-  signal.throwIfAborted()
+/** V13.1 review task is a local session task, not a chat reply. Same lock as streaming protects deletion/import. */
+const reviewTaskAllowed=(id:string)=>!get().importingHistory&&!deletingSessions.has(id)&&!!getSession(id)&&memoryPreference(useMemoryLibrary.getState(),id).injection!=='pure'
+const requireReviewIdle=(id:string)=>{
+  if(!reviewTaskAllowed(id)||getStreamController(id))throw new Error('请先结束生成或退出纯净模式')
+  return getSession(id)!
 }
+const updateReviewJob=async(id:string,job:ReviewJob|undefined)=>{
+  if(!getSession(id)||get().importingHistory||deletingSessions.has(id))throw new Error('会话已变化')
+  updateSession(id,s=>({...s,reviewJobV131:job}))
+  await persist(id)
+  if(!getSession(id)||get().sessionSaveErrors[id])throw new Error('本地保存失败，请检查存储空间')
+}
+export const setReviewModeV131=(id:string,mode:ReviewMode)=>{
+  if(!reviewTaskAllowed(id)||getStreamController(id))return
+  updateSession(id,s=>({...s,reviewModeV131:mode}));persist(id)
+}
+export const prepareReviewV131=async(id:string,count:number)=>{
+  const s=requireReviewIdle(id)
+  if(s.reviewJobV131)throw new Error('请先清除上次审核任务')
+  const job=makeReviewJob(s,getVisibleMessages(s),count)
+  if(!job.groups.length)throw new Error('没有可预审的问答')
+  await updateReviewJob(id,job)
+}
+export const discardReviewV131=async(id:string)=>{requireReviewIdle(id);await updateReviewJob(id,undefined)}
+export const chooseReviewV131=async(id:string,groupId:string,on:boolean)=>{
+  const s=requireReviewIdle(id),job=s.reviewJobV131
+  if(!job)return
+  await updateReviewJob(id,{...job,groups:job.groups.map(g=>g.id===groupId?chooseReviewGroup(g,on):g)})
+}
+export const chooseAllReviewV131=async(id:string,on:boolean)=>{
+  const s=requireReviewIdle(id),job=s.reviewJobV131
+  if(!job)return
+  await updateReviewJob(id,{...job,groups:job.groups.map(g=>chooseReviewGroup(g,on))})
+}
+export const splitReviewV131=async(id:string,groupId:string)=>{
+  const s=requireReviewIdle(id),job=s.reviewJobV131,group=job?.groups.find(g=>g.id===groupId)
+  if(!job||!group)throw new Error('没有待拆分档案')
+  const rounds=eligibleReviewRounds(group,s,getVisibleMessages(s))
+  if(!rounds)throw new Error('原文或权限已变化')
+  await updateReviewJob(id,splitReviewGroup(job,group,rounds))
+}
+export const protectReviewV131=async(id:string,groupId:string)=>{
+  const s=requireReviewIdle(id),job=s.reviewJobV131,group=job?.groups.find(g=>g.id===groupId)
+  if(!job||!group||!eligibleReviewRounds(group,s,getVisibleMessages(s)))throw new Error('原文或权限已变化')
+  const protectedIds=[...new Set([...(s.compactionProtectedIds??[]),...group.refs.map(r=>r.userId)])]
+  updateSession(id,current=>({...current,compactionProtectedIds:protectedIds,reviewJobV131:{...job,groups:job.groups.map(g=>g.id===groupId?{...g,state:'kept' as const,eligible:false,reason:'原文保护'}:g)}}))
+  await persist(id)
+  if(!getSession(id)||get().sessionSaveErrors[id])throw new Error('保护设置保存失败')
+}
+export const editReviewV131=async(id:string,groupId:string,text:string)=>{
+  const s=requireReviewIdle(id),job=s.reviewJobV131,group=job?.groups.find(g=>g.id===groupId)
+  if(!job||!group||!['draft','accepted','kept','failed'].includes(group.state))throw new Error('档案不可编辑')
+  const rounds=eligibleReviewRounds(group,s,getVisibleMessages(s))
+  if(!rounds)throw new Error('原文或权限已变化')
+  const issue=reviewTextIssue(text,rounds,job.profile)
+  await updateReviewJob(id,{...job,groups:job.groups.map(g=>g.id===groupId?{...g,state:'draft',draft:text,issue,reason:issue,interrupted:false}:g)})
+}
+export const decideReviewV131=async(id:string,groupId:string,decision:'accepted'|'kept'|'queued')=>{
+  const s=requireReviewIdle(id),job=s.reviewJobV131,group=job?.groups.find(g=>g.id===groupId)
+  if(!job||!group||!group.eligible||group.state==='applied')throw new Error('档案不可操作')
+  if(decision==='accepted'){
+    const rounds=eligibleReviewRounds(group,s,getVisibleMessages(s))
+    if(!['draft','accepted','kept'].includes(group.state)||!rounds||!group.draft||group.interrupted)throw new Error('需要完整且有效的候选摘要')
+    const issue=reviewTextIssue(group.draft,rounds,job.profile);if(issue)throw new Error(issue)
+  }
+  await updateReviewJob(id,{...job,groups:job.groups.map(g=>g.id===groupId?{...g,state:decision,reason:decision==='kept'?'用户保留原文':undefined}:g)})
+}
+const reviewProgressV131=(id:string,progress:ReviewProgress|undefined)=>set(state=>({reviewProgressV131:{...state.reviewProgressV131,[id]:progress}}))
+const runSessionReviewV131=async(id:string,job:ReviewJob,controller:AbortController,historyOverride?:Message[])=>{
+  const key=useSettings.getState().apiKey??''
+  if(!key.trim())throw new Error('请先设置 API Key')
+  set(state=>({compacting:{...state.compacting,[id]:true}}))
+  try{
+    return await runReviewGroups(job,controller.signal,{
+      resolve:g=>{const current=getSession(id);return current&&reviewTaskAllowed(id)&&eligibleReviewRounds(g,current,getVisibleMessages(current))?eligibleReviewRounds(g,current,historyOverride??getVisibleMessages(current)):undefined},
+      generate:(_g,rounds,take,progress)=>generateReviewText(key,rounds,job.profile,id,controller.signal,take,progress),
+      save:next=>updateReviewJob(id,next),progress:p=>reviewProgressV131(id,p),
+    })
+  }finally{set(state=>({compacting:{...state.compacting,[id]:false}}));reviewProgressV131(id,undefined)}
+}
+const applyReviewedV131=async(id:string,job:ReviewJob,signal:AbortSignal,historyOverride?:Message[])=>{
+  signal.throwIfAborted()
+  const current=getSession(id)
+  if(!current||!reviewTaskAllowed(id)||get().sessionSaveErrors[id]||current.reviewJobV131?.id!==job.id)throw new Error('审核任务已变化')
+  const history=historyOverride??getVisibleMessages(current)
+  // Revalidate against the *current* branch as well as the request's history before touching metadata.
+  const {blocks,groupIds}=acceptedReviewBlocks(job,current,history)
+  if(!blocks.length)return 0
+  const visible=getVisibleMessages(current)
+  acceptedReviewBlocks(job,current,visible,new Set(groupIds))
+  const oldAuto=validCompaction(current,visible),oldManual=validManualCompaction(current,withoutCompacted(visible,oldAuto))
+  const field=job.source==='auto'&&useSettings.getState().autoCompact?'compaction':'manualCompaction'
+  const next=mergeReviewBlocks(field==='compaction'?oldAuto:oldManual,blocks,visible)
+  const previous=compressionFields(current),priorJob=current.reviewJobV131
+  const applied={...job,groups:job.groups.map(g=>groupIds.includes(g.id)?{...g,state:'applied' as const}:g)}
+  const counts=reviewCounts(applied)
+  updateSession(id,s=>({...s,[field]:next,reviewJobV131:applied,manualPendingV12:false,
+    ...(field==='manualCompaction'?{contextCompress:next?.msgIds.length??0,safeManualRequested:!!next?.msgIds.length,manualTargetIds:next?.msgIds??[],manualTargetReplyIds:next?.blocks?.flatMap(b=>b.replyIds)??[]}:{}),
+    compactionNotice:{at:Date.now(),saved:counts.applied,kept:counts.kept,failed:counts.failed,deferred:counts.queued+counts.running+counts.draft+counts.accepted,calls:applied.calls,reasons:[]},
+    compactionVersions:appendCompactionVersion(s,'人工审核前')}))
+  await persist(id)
+  if(!getSession(id)||get().sessionSaveErrors[id]){
+    updateSession(id,s=>({...s,...previous,reviewJobV131:priorJob}));throw new Error('审核应用保存失败，未替换原文')
+  }
+  return blocks.reduce((n,b)=>n+b.msgIds.length,0)
+}
+const reviewWithLock=async<T,>(id:string,action:(controller:AbortController)=>Promise<T>)=>{
+  requireReviewIdle(id)
+  const controller=new AbortController()
+  set(state=>({streaming:{...state.streaming,[id]:controller}}))
+  try{return await action(controller)}finally{
+    set(state=>({streaming:Object.fromEntries(Object.entries(state.streaming).filter(([sid,c])=>sid!==id||c!==controller))}));trimSessionCache()
+  }
+}
+export const startReviewV131=async(id:string)=>reviewWithLock(id,async controller=>{
+  const s=getSession(id)!,job=s.reviewJobV131
+  if(!job)throw new Error('请先预审范围')
+  // A manually resumed job never auto-applies, even if it was originally triggered by auto mode.
+  await runSessionReviewV131(id,{...job,mode:'manual'},controller)
+})
+export const stopReviewV131=(id:string)=>{if(get().compacting[id])getStreamController(id)?.abort()}
+export const applyReviewV131=async(id:string)=>reviewWithLock(id,async controller=>{
+  const job=getSession(id)?.reviewJobV131
+  if(!job)throw new Error('没有待审核档案')
+  return await applyReviewedV131(id,job,controller.signal)
+})
 
 /** 上下文管理：开关自动压缩，可同时设置 token 水位。 */
 export const setContextAutoCompress = (id: string, enabled: boolean, budget?: number) => {
@@ -1553,8 +1664,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         reply = { ...reply, latestReminder }
         updateReply(sessionId, reply)
         persist(sessionId)
-        // 安全压缩：手动指定早期轮次 + 自动阈值。摘要全部成功且落盘后才移出原文。
-        let compressionAttempted=false
+        // V13.1: no paid V12 pending task is replayed. Default auto mode generates drafts, not applied summaries.
         let history = prepared.history
         let compactionText = ''
         let compressedIds=new Set<string>()
@@ -1562,54 +1672,42 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         const pure=preference.injection==='pure'
         const automatic = !pure && useSettings.getState().autoCompact
         const current = getSession(sessionId)
-        const oldAuto = automatic ? validCompaction(current,history) : undefined
-        const manualHistory = withoutCompacted(history,oldAuto)
-        let manual = validManualCompaction(current,manualHistory)
-        const requested = manualRounds(manualHistory,current)
-        const markCompacting = (on:boolean) => set(state=>({compacting:{...state.compacting,[sessionId]:on}}))
-        try {
-          if (!pure) {
-          let auto = oldAuto
-          if (requested.length && !manual) {
-            compressionAttempted=true;markCompacting(true)
-            const result=current?.manualPendingV12===true
-              ? await attemptCompaction(useSettings.getState().apiKey??'',undefined,requested,history,controller.signal,compactionProfile(current),sessionId)
-              : {next:undefined,notice:{at:Date.now(),saved:0,kept:requested.length,failed:0,deferred:0,calls:0,reasons:['旧版或失效的待整理任务已取消，请重新确认']}}
-            await saveSafeCompaction(sessionId,'manualCompaction',result.next,controller.signal,result.notice)
-            manual=result.next
-          }
-          if (automatic && !current?.compactionPaused && !compressionAttempted) {
-            const excluded = new Set(current?.contextExcluded ?? [])
-            const budgetSession=getSession(sessionId)??current
-            const budgetPreview=budgetSession?previewContextRequest(budgetSession,prepared.question,initial.model??MODEL,initial.thinking,initial.search,history,prepared.prefix):undefined
-            const predicted=budgetPreview?assessWindow(budgetPreview.evidence,useCacheDiagnostics.getState().records,sessionId).high:0
-            if (predicted>getCompactionTrigger()) {
-              const rounds=pickRoundsToCompact(history,budgetSession,excluded,manual,Math.max(0,Math.ceil((predicted-getCompactionTrigger()+24_000)/0.35)))
-              if(rounds.length) {
-                compressionAttempted=true;markCompacting(true)
-                const result=await attemptCompaction(useSettings.getState().apiKey??'',oldAuto,rounds,history,controller.signal,compactionProfile(current),sessionId)
-                await saveSafeCompaction(sessionId,'compaction',result.next,controller.signal,result.notice)
-                auto=result.next
+        if(!pure&&current){
+          if(current.manualPendingV12){updateSession(sessionId,s=>({...s,manualPendingV12:false}));persist(sessionId)}
+          const oldAuto=automatic?validCompaction(current,history):undefined
+          const oldManual=validManualCompaction(current,withoutCompacted(history,oldAuto))
+          const existingJob=current.reviewJobV131
+          const unresolved=existingJob?.groups.some(g=>['queued','running','draft','accepted','failed'].includes(g.state))
+          if(automatic&&!current.compactionPaused&&!unresolved&&!prepared.prefix){
+            const excluded=new Set(current.contextExcluded??[])
+            const budgetPreview=previewContextRequest(current,prepared.question,initial.model??MODEL,initial.thinking,initial.search,history,prepared.prefix)
+            const predicted=assessWindow(budgetPreview.evidence,useCacheDiagnostics.getState().records,sessionId).high
+            if(predicted>getCompactionTrigger()){
+              const rounds=pickRoundsToCompact(history,current,excluded,oldManual,Math.max(0,Math.ceil((predicted-getCompactionTrigger()+24_000)/0.35)))
+              if(rounds.length){
+                try{
+                  // Explicitly keep previous review record until user discards it; no invisible replacement.
+                  if(!existingJob||existingJob.groups.every(g=>g.state==='applied')){
+                    const job=makeReviewJob(current,history,0,'auto',new Set(rounds.map(r=>r[0].id)))
+                    await updateReviewJob(sessionId,job)
+                    const result=await runSessionReviewV131(sessionId,job,controller,history)
+                    if(job.mode!=='manual')await applyReviewedV131(sessionId,result,controller.signal,history)
+                  }
+                }catch(error){controller.signal.throwIfAborted();console.warn('历史整理未完成，使用有效原文/档案',error instanceof Error?error.name:'Error')}
+                // Avoid repeated paid attempts. The user can explicitly resume/new job.
+                const reviewed=getSession(sessionId)?.reviewJobV131
+                if(!reviewed||reviewed.groups.some(g=>g.state!=='applied')){updateSession(sessionId,s=>({...s,compactionPaused:true}));persist(sessionId)}
               }
             }
           }
           const latest=getSession(sessionId)
-          if(!latest || automatic!==useSettings.getState().autoCompact ||
-             JSON.stringify(latest.contextExcluded ?? [])!==JSON.stringify(current?.contextExcluded ?? []))
-            throw new Error('压缩期间上下文设置已变化，请重试')
-          // 不重新总结已经保存的旧块；开关关闭或校验失败的摘要不参与请求。
-          auto=automatic ? validCompaction(latest,history) : undefined
-          const afterAuto=withoutCompacted(history,auto)
-          manual=validManualCompaction(latest,afterAuto)
-          if (manualRounds(afterAuto,latest).length && !manual) throw new Error('手动压缩摘要未通过校验，原文未移出')
+          if(!latest||automatic!==useSettings.getState().autoCompact||JSON.stringify(latest.contextExcluded??[])!==JSON.stringify(current.contextExcluded??[]))throw new Error('上下文设置已变化，请重试')
+          const auto=automatic?validCompaction(latest,history):undefined
+          const afterAuto=withoutCompacted(history,auto),manual=validManualCompaction(latest,afterAuto)
           history=withoutCompacted(afterAuto,manual)
-          compressedIds=new Set([...(auto?.msgIds ?? []),...(manual?.msgIds ?? [])])
+          compressedIds=new Set([...(auto?.msgIds??[]),...(manual?.msgIds??[])])
           compactionText=[compactionSystem(auto),compactionSystem(manual)].filter(Boolean).join('\n\n')
-          }
-        } catch(error) {
-          controller.signal.throwIfAborted()
-          throw new Error('安全压缩未完成，未使用失败的摘要：'+(error instanceof Error ? error.message : String(error)))
-        } finally { markCompacting(false) }
+        }
         let memoryData = useMemoryLibrary.getState()
         const recent=recentMemoryContext(prepared.history,new Set(getSession(sessionId)?.contextExcluded??[]))
         let notes=reply.memoryTrace?.notes??[], calls=reply.memoryTrace?.calls??0

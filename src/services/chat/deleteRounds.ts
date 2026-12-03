@@ -113,6 +113,7 @@ export const deleteRoundsFromSession = (
 
   session = {
     ...session,
+    ...(session.reviewJobV131?.groups.some(g=>g.refs.some(r=>removedIds.has(r.userId)||removedIds.has(r.replyId)))?{reviewJobV131:undefined}:{}),
     contextExcluded: session.contextExcluded?.filter((id) => !removedUsers.has(id)),
     ...(targets ? { contextCompress: targets.length, safeManualRequested: targets.length>0, manualTargetIds:targets.map(t=>t.id), manualTargetReplyIds:targets.map(t=>t.replyId!), ...(targets.length===0?{manualCompaction:undefined}:{}) } : compress ? { contextCompress: Math.max(0, compress - compressRemoved) } : {}),
     ...(summaryBlocks ? { summaryBlocks } : {}),

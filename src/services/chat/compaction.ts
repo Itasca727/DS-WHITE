@@ -87,7 +87,8 @@ export const validManualCompaction = (session: Session | undefined, history: Mes
   const expected = manualRounds(history,session)
   if (!expected.length) return undefined
   const valid = validateCompaction(session?.manualCompaction,history,session)
-  return valid && valid.msgIds.length===expected.length && valid.msgIds.every((id,i)=>id===expected[i][0].id) ? valid : undefined
+  const targets=new Map(expected.map(r=>[r[0].id,r[1].id]))
+  return fromBlocks((valid?.blocks??[]).filter(b=>b.msgIds.every((id,i)=>targets.get(id)===b.replyIds[i])))
 }
 
 /** 去掉已被摘要覆盖的轮次（提问 + 紧跟的回答） */
@@ -297,4 +298,56 @@ export const attemptCompaction = async (apiKey:string,previous:Compaction|undefi
   const next=fromBlocks(blocks)
   const notice={at:Date.now(),saved:additions.reduce((n,b)=>n+b.msgIds.length,0),kept:result.kept,failed:result.failed,deferred:result.deferred,calls:result.calls,reasons:result.reasons}
   return {next,notice}
+}
+
+/** V13.1: review drafts use the same independent official summary endpoint. No normal chat prompt changes. */
+const reviewParts = (rounds:Round[],profile:CompactionProfile):SourcePart[] => rounds.flatMap((round,i)=>splitText(transcript(round),profileLimits(profile).budget-512).map((text,j)=>({id:`R${i+1}.${j+1}`,text})))
+export const reviewTextIssue = (text:string,rounds:Round[],profile:CompactionProfile):string|undefined => {
+  try {
+    const parts=reviewParts(rounds,profile)
+    validateDetailedSummary(text,parts,profile)
+    const headers=[...text.matchAll(/^【来源 R([0-9]+)\.[0-9.]+】[ \t]*$/gm)]
+    if(text.slice(0,headers[0]?.index??text.length).trim())return '摘要含额外前言'
+    const bodies=new Map<number,string>()
+    headers.forEach((m,i)=>{const id=Number(m[1]);bodies.set(id,(bodies.get(id)??'')+text.slice(m.index!+m[0].length,headers[i+1]?.index??text.length))})
+    if(rounds.some((r,i)=>!shortExchangePreserved(r[0].content,getReplyText(r[1]),bodies.get(i+1)??'')))return '短句原话缺失'
+    const before=rounds.reduce((n,r)=>n+compactionRoundTokens(r),0)
+    if(estimateTokens(text)+8>=before)return '摘要未节省 Token'
+    return undefined
+  }catch{return '来源或细节校验未通过'}
+}
+export const reviewedBlock = (text:string,rounds:Round[],profile:CompactionProfile):CompactionBlock => {
+  const issue=reviewTextIssue(text,rounds,profile)
+  if(issue||!rounds.length||rounds.some(r=>!canCompactRound(r)))throw new Error(issue??'原文状态已变化')
+  return {text:text.trim(),msgIds:rounds.map(r=>r[0].id),replyIds:rounds.map(r=>r[1].id),sourceMarks:rounds.map(compactionSourceMark),coveredTokens:rounds.reduce((n,r)=>n+compactionRoundTokens(r),0),createdAt:Date.now(),event:{version:1,from:rounds[0]![0].createdAt,to:rounds.at(-1)![1].createdAt}}
+}
+/** Preserve even rejected candidate text for user inspection; incomplete output can never auto-apply. */
+export const generateReviewText = async (apiKey:string,rounds:Round[],profile:CompactionProfile,scope:string,signal:AbortSignal,take:()=>void,onProgress:(stage:'request'|'validation',chars:number)=>void):Promise<{text:string;issue?:string;interrupted?:boolean}> => {
+  const parts=reviewParts(rounds,profile),batches:SourcePart[][]=[];let batch:SourcePart[]=[]
+  for(const part of parts){if(batch.length&&bytes(inputOf([...batch,part]))>profileLimits(profile).budget){batches.push(batch);batch=[]}batch.push(part)}
+  if(batch.length)batches.push(batch)
+  const outputs:string[]=[]
+  let text=''
+  try{
+    for(const group of batches){
+      signal.throwIfAborted();take();text='';let complete=false,reason:string|undefined
+      onProgress('request',outputs.reduce((n,s)=>n+s.length,0))
+      for await(const event of streamMessage(apiKey,{model:'deepseek-flash',system:SUMMARIZER_SYSTEM+'\n'+profileLimits(profile).target+'\n保持事件前后关系。80 字符以内的问答原话必须逐字保留在对应来源。只输出指定来源档案，不增加前言。尽量简洁但不得丢失关键经历、称呼及约定。',messages:[{role:'user',content:inputOf(group)}],thinking:{type:'disabled'},tools:[],safety_check:{level:'high'}},signal,{kind:'memory-summary',label:'高保真上下文分批压缩',scope})){
+        if(event.type==='content_block_start'&&event.content_block.type==='text')text+=event.content_block.text
+        if(event.type==='content_block_delta'&&event.delta.type==='text_delta')text+=event.delta.text
+        if(event.type==='message_delta')reason=event.delta.stop_reason
+        if(event.type==='message_stop')complete=true
+        onProgress('request',outputs.reduce((n,s)=>n+s.length,0)+text.length)
+      }
+      signal.throwIfAborted()
+      if(!complete||reason!=='end_turn'||!text.trim())return {text:[...outputs,text].filter(Boolean).join('\n\n'),issue:reason==='max_tokens'?'摘要达到输出上限':reason==='refusal'?'摘要请求被拒绝':'摘要未完整结束',interrupted:true}
+      outputs.push(text.trim());text=''
+    }
+  }catch(error){
+    if(signal.aborted)throw error
+    if(error instanceof Error&&error.name==='CompressionCallLimit')throw error
+    return {text:[...outputs,text].filter(Boolean).join('\n\n'),issue:'整理请求失败',interrupted:true}
+  }
+  const result=outputs.join('\n\n');onProgress('validation',result.length)
+  return {text:result,issue:reviewTextIssue(result,rounds,profile)}
 }
