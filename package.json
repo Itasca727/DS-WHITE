@@ -49,7 +49,9 @@
     "overrides": {
       "tinypool@2.1.0": "2.1.2",
       "dompurify@3.4.17": "3.5.2",
-      "lodash-es@4.17.21": "4.18.1"
+      "lodash-es@4.17.21": "4.18.1",
+      "@huggingface/transformers@3.8.1>onnxruntime-node": "-",
+      "@huggingface/transformers@3.8.1>sharp": "-"
     }
   }
 }
