@@ -1,5 +1,5 @@
 // Mock API, actual compiled modules. No key or remote calls.
-const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm'), path = require('node:path'), ts = require('typescript')
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm'), path = require('node:path'), ts = require(process.env.WHITE_TEST_TYPESCRIPT || 'typescript')
 const storage = new Map(), localStorage = { getItem: k => storage.get(k) ?? null, setItem: (k,v) => storage.set(k,v) }
 const create = init => { let state = init(); return { getState: () => state, setState: next => { state = {...state,...next} } } }
 let seq=0, calls=[], failAt=0, splitOnce=false
@@ -7,7 +7,7 @@ const createId = () => `id-${++seq}`
 function load(file,deps) {
  const result = ts.transpileModule(fs.readFileSync(path.resolve(__dirname,'..',file),'utf8'), {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX},reportDiagnostics:true})
  assert.equal(result.diagnostics.filter(x=>x.category===ts.DiagnosticCategory.Error).length,0)
- const module={exports:{}}; vm.runInNewContext(result.outputText,{module,exports:module.exports,localStorage,TextEncoder,AbortController,require:id=>{if(id.endsWith('privacyVault.js'))return {protectedGet:k=>localStorage.getItem(k),protectedSet:(k,v)=>localStorage.setItem(k,v),securityLog:()=>{}};if(!(id in deps))throw Error(id);return deps[id]}});return module.exports
+ const module={exports:{}}; vm.runInNewContext(result.outputText,{module,exports:module.exports,localStorage,TextEncoder,AbortController,require:id=>{if(!Object.hasOwn(deps,id) && Object.hasOwn(require('./current.cjs'),id))return require('./current.cjs')[id];if(id.endsWith('privacyVault.js'))return {protectedGet:k=>localStorage.getItem(k),protectedSet:(k,v)=>localStorage.setItem(k,v),securityLog:()=>{}};if(!(id in deps))throw Error(id);return deps[id]}});return module.exports
 }
 const lib=load('src/services/memoryLibrary.ts',{zustand:{create},'../utils/id.js':{createId}})
 const summary=load('src/services/chat/memorySummary.ts',{'../api/client.js':{streamMessage:async function*(key,body){const input=body.messages[0].content;calls.push(input);assert.ok(Buffer.byteLength(input)<=22000);if(splitOnce){splitOnce=false;throw Error('user input too long, exceeds max 32768 tokens')}if(failAt===calls.length)throw Error('network error');yield {type:'content_block_delta',delta:{type:'text_delta',text:`摘要 ${calls.length}`}};yield {type:'message_stop'}}},'./branches.js':{getVisibleMessages:s=>s.pairs},'./reply.js':{getContextRounds:x=>x,getReplyText:x=>x.text}})

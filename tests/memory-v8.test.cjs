@@ -1,9 +1,9 @@
-const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path'),ts=require('typescript')
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path'),ts=require(process.env.WHITE_TEST_TYPESCRIPT || 'typescript')
 const {webcrypto}=require('node:crypto')
 const storage=new Map(),localStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)}
 const create=init=>{let state=init();return {getState:()=>state,setState:p=>{state={...state,...p}}}}
 let seq=0;const createId=()=>`test-${++seq}`
-function load(file,deps={}){const out=ts.transpileModule(fs.readFileSync(path.resolve(__dirname,'..',file),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX},reportDiagnostics:true});assert.equal(out.diagnostics.filter(d=>d.category===ts.DiagnosticCategory.Error).length,0);const module={exports:{}};vm.runInNewContext(out.outputText,{module,exports:module.exports,localStorage,TextEncoder,crypto:webcrypto,require:id=>{if(id.endsWith('privacyVault.js'))return {protectedGet:k=>localStorage.getItem(k),protectedSet:(k,v)=>localStorage.setItem(k,v),securityLog:()=>{}};if(!(id in deps))throw Error(id);return deps[id]}});return module.exports}
+function load(file,deps={}){const out=ts.transpileModule(fs.readFileSync(path.resolve(__dirname,'..',file),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX},reportDiagnostics:true});assert.equal(out.diagnostics.filter(d=>d.category===ts.DiagnosticCategory.Error).length,0);const module={exports:{}};vm.runInNewContext(out.outputText,{module,exports:module.exports,localStorage,TextEncoder,crypto:webcrypto,require:id=>{if(!Object.hasOwn(deps,id) && Object.hasOwn(require('./current.cjs'),id))return require('./current.cjs')[id];if(id.endsWith('privacyVault.js'))return {protectedGet:k=>localStorage.getItem(k),protectedSet:(k,v)=>localStorage.setItem(k,v),securityLog:()=>{}};if(!(id in deps))throw Error(id);return deps[id]}});return module.exports}
 const lib=load('src/services/memoryLibrary.ts',{zustand:{create},'../utils/id.js':{createId}})
 const reply=load('src/services/chat/reply.ts')
 const context=load('src/services/chat/context.ts',{'../memory.js':{useMemory:{getState:()=>({coreAnchors:[]})}},'./recall.js':{recallRounds:()=>[]},'./reply.js':reply})
@@ -42,7 +42,7 @@ const body=(mode,h,question,snap)=>{const auth=lib.archiveAuthorizer(data(),a);r
  lib.setMemoryPreference(a,{background:true});lib.toggleMemoryEntry(arc,false);assert.ok(!lib.archiveAuthorizer(data(),a)(s1).entries.some(e=>e.id===arc));lib.toggleMemoryEntry(arc,true)
  lib.moveMemoryToBackground(arcA);assert.ok(!lib.archiveAuthorizer(data(),a)(s1).entries.some(e=>e.id===arcA));assert.ok(snapshot(b,'高中').entries.some(e=>e.id===arcA));assert.equal(data().entries.find(e=>e.id===arcA).libraryId,bg)
  const reloaded=load('src/services/memoryLibrary.ts',{zustand:{create},'../utils/id.js':{createId}});assert.equal(reloaded.memoryPreference(reloaded.useMemoryLibrary.getState(),a).background,true);assert.equal(reloaded.memoryPreference(reloaded.useMemoryLibrary.getState(),c).background,undefined)
- const exported=JSON.parse(lib.exportMemoryLibrary());assert.equal(exported.version,8);assert.equal(exported.preferences[a].background,true)
+ const exported=JSON.parse(lib.exportMemoryLibrary());assert.equal(exported.version,14);assert.equal(exported.preferences[a].background,true)
  lib.setLibraryEnabled(false);assert.equal(fixed(a),'');assert.equal(snapshot(a,'高中').entries.length,0)
  console.log('PASS V8: opt-in shared background + always-private scope, legacy groups, privacy, persistent membership, move/revocation, 500-round exact prefix in all 3 modes')
 })().catch(e=>{console.error(e);process.exitCode=1})

@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
-const ts = require('typescript')
+const ts = require(process.env.WHITE_TEST_TYPESCRIPT || 'typescript')
 const vm = require('node:vm')
 const root = path.resolve(__dirname, '..')
 const persisted = new Map()
@@ -15,7 +15,7 @@ function load(relative, dependencies) {
   const out = ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX }, reportDiagnostics: true })
   assert.deepEqual(out.diagnostics.filter(d => d.category === ts.DiagnosticCategory.Error), [])
   const module = { exports: {} }
-  vm.runInNewContext(out.outputText, { module, exports: module.exports, localStorage, TextEncoder, require: id => { if(id.endsWith('privacyVault.js'))return {protectedGet:k=>localStorage.getItem(k),protectedSet:(k,v)=>localStorage.setItem(k,v),securityLog:()=>{}};if (!(id in dependencies)) throw Error(`Unexpected dependency: ${id}`); return dependencies[id] } })
+  vm.runInNewContext(out.outputText, { module, exports: module.exports, localStorage, TextEncoder, require: id => {if(!Object.hasOwn(dependencies,id) && Object.hasOwn(require('./current.cjs'),id))return require('./current.cjs')[id]; if(id.endsWith('privacyVault.js'))return {protectedGet:k=>localStorage.getItem(k),protectedSet:(k,v)=>localStorage.setItem(k,v),securityLog:()=>{}};if (!(id in dependencies)) throw Error(`Unexpected dependency: ${id}`); return dependencies[id] } })
   return module.exports
 }
 const lib = load('src/services/memoryLibrary.ts', { zustand: { create }, '../utils/id.js': { createId: () => `id-${++nextId}` } })
@@ -33,7 +33,12 @@ assert.equal(lib.memoryLibrarySystem(), '')
 lib.saveMemoryEntry('AI 草稿内容', 'ai')
 assert.match(lib.memoryLibrarySystem(), /AI 草稿内容/)
 const exported = lib.exportMemoryLibrary()
-assert.equal(lib.importMemoryLibrary(exported), 0)
+// V14 imports isolated, disabled copies, even for an existing backup.
+const originals = lib.useMemoryLibrary.getState().entries
+assert.equal(lib.importMemoryLibrary(exported), 2)
+const copies = lib.useMemoryLibrary.getState().entries.filter(e => !originals.some(o => o.id === e.id))
+assert.equal(copies.length, 2)
+assert.ok(copies.every(e => !e.enabled && !originals.some(o => o.libraryId === e.libraryId)))
 const incoming = JSON.parse(exported)
 incoming.entries = [{ ...incoming.entries[0], id: 'other', text: '导入内容', enabled: true }]
 assert.equal(lib.importMemoryLibrary(JSON.stringify(incoming)), 1)
@@ -46,9 +51,9 @@ failWrite = false
 lib.setLibraryEnabled(false)
 assert.equal(lib.memoryLibrarySystem(), '')
 lib.deleteMemoryEntry(id)
-assert.equal(lib.useMemoryLibrary.getState().entries.length, 2)
+assert.equal(lib.useMemoryLibrary.getState().entries.length, 4)
 const restored = load('src/services/memoryLibrary.ts', { zustand: { create }, '../utils/id.js': { createId: () => 'new' } })
-assert.equal(restored.useMemoryLibrary.getState().entries.length, 2)
+assert.equal(restored.useMemoryLibrary.getState().entries.length, 4)
 assert.equal(restored.memoryLibrarySystem(), '')
 let sent
 const fakeSession = { contextExcluded: ['excluded'], messages: [[{id:'excluded',content:'excluded secret',createdAt:0},{status:'done'}],[{id:'ok',content:'hello',createdAt:0},{status:'done',text:'world'}]] }
@@ -61,7 +66,7 @@ const summary = load('src/services/chat/memorySummary.ts', {
   assert.match(sent.messages[0].content, /hello/)
   assert.doesNotMatch(sent.messages[0].content, /excluded secret/)
   assert.equal(sent.model, 'deepseek-flash')
-  assert.equal(lib.useMemoryLibrary.getState().entries.length, 2)
+  assert.equal(lib.useMemoryLibrary.getState().entries.length, 4)
   await assert.rejects(summary.generateMemorySummary(fakeSession, 10, '', new AbortController().signal))
-  console.log('PASS: memory CRUD, switch, backup merge, persistence, quota error, summary request and draft isolation')
+  console.log('PASS: memory CRUD, switch, backup copies, persistence, quota error, summary request and draft isolation')
 })().catch(error => { console.error(error); process.exitCode = 1 })

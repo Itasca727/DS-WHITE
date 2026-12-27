@@ -9,7 +9,7 @@ export type WindowEvidence = {group:string; legacyGroup:string; visible:number; 
 export type WindowRecord = BudgetRecord & {windowEvidence?:WindowEvidence;firstInputTokens?:number}
 const safeNumber = (n:unknown):n is number => typeof n==='number' && Number.isFinite(n) && n>=0
 export const firstInputCount = (u?:MessageUsage):number|undefined => {
-  if(!u || ![u.input_tokens,u.cache_creation_input_tokens,u.cache_read_input_tokens].every(safeNumber))return undefined
+  if(!u || ![u.input_tokens,u.cache_creation_input_tokens,u.cache_read_input_tokens].every(safeNumber)){return undefined}
   const n=u.input_tokens+u.cache_creation_input_tokens+u.cache_read_input_tokens
   return Number.isSafeInteger(n) && n>0?n:undefined
 }
@@ -20,7 +20,7 @@ export const windowConfig=(p:{injection?:string;retrieval?:string;cachePolicy?:s
 export const requestFiles=(history:Message[],question:{files:FileAttachment[]})=>[...history.flatMap(m=>m.role==='user'?m.files:[]),...question.files]
 // File size is NOT parsed text length. PDF/Office extraction and compressed pages can vary greatly.
 export const documentAllowance=(file?:Pick<FileAttachment,'size'|'mimeType'|'name'>)=>{
-  if(!file||!safeNumber(file.size)||file.size===0)return 32_768
+  if(!file||!safeNumber(file.size)||file.size===0){return 32_768}
   const text=/^text\//i.test(file.mimeType)||/\.(txt|md|csv|json|xml|html|log|ts|py|js)$/i.test(file.name)
   return Math.max(8192,Math.ceil(file.size/(text?1:4)))
 }
@@ -28,7 +28,7 @@ export const windowEvidence=(body:CreateMessageRequest,budget:Budget=measureRequ
   const byId=new Map(files.filter(f=>f.serverId).map(f=>[f.serverId!,f]))
   const opaque:Record<string,number>={},occurrences=new Map<string,number>()
   let unknown=0,images=0,documents=0,webpages=0,han=0,latin=0,other=0,examined=0
-  const sample=(text:string)=>{for(const c of text.slice(0,Math.min(4000,Math.max(0,32000-examined)))){examined++;if(/\p{Script=Han}/u.test(c))han++;else if(/[a-z]/i.test(c))latin++;else other++}}
+  const sample=(text:string)=>{for(const c of text.slice(0,Math.min(4000,Math.max(0,32000-examined)))){examined++;if(/\p{Script=Han}/u.test(c)){han++;}else if(/[a-z]/i.test(c)){latin++;}else {other++}}}
   const add=(kind:string,id:string,cost:number)=>{const base=kind+':'+fingerprint(id),n=(occurrences.get(base)??0)+1;occurrences.set(base,n);opaque[base+':'+n]=cost}
   sample(body.system)
   for(const m of body.messages){if(typeof m.content==='string'){sample(m.content);continue}

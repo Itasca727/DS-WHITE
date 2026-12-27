@@ -1,15 +1,15 @@
-const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path'),ts=require('typescript')
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path'),ts=require(process.env.WHITE_TEST_TYPESCRIPT || 'typescript')
 const {webcrypto}=require('node:crypto')
 const storage=new Map(),localStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)}
 const create=init=>{let state=init();return {getState:()=>state,setState:p=>{state={...state,...p}}}}
 let seq=0;const createId=()=>`test-${++seq}`
-function load(file,deps={}){const out=ts.transpileModule(fs.readFileSync(path.resolve(__dirname,'..',file),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX},reportDiagnostics:true});assert.equal(out.diagnostics.filter(d=>d.category===ts.DiagnosticCategory.Error).length,0);const module={exports:{}};vm.runInNewContext(out.outputText,{module,exports:module.exports,localStorage,TextEncoder,crypto:webcrypto,require:id=>{if(id.endsWith('privacyVault.js'))return {protectedGet:k=>localStorage.getItem(k),protectedSet:(k,v)=>localStorage.setItem(k,v),securityLog:()=>{}};if(!(id in deps))throw Error(id);return deps[id]}});return module.exports}
+function load(file,deps={}){const out=ts.transpileModule(fs.readFileSync(path.resolve(__dirname,'..',file),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX},reportDiagnostics:true});assert.equal(out.diagnostics.filter(d=>d.category===ts.DiagnosticCategory.Error).length,0);const module={exports:{}};vm.runInNewContext(out.outputText,{module,exports:module.exports,localStorage,TextEncoder,crypto:webcrypto,require:id=>{if(!Object.hasOwn(deps,id) && Object.hasOwn(require('./current.cjs'),id))return require('./current.cjs')[id];if(id.endsWith('privacyVault.js'))return {protectedGet:k=>localStorage.getItem(k),protectedSet:(k,v)=>localStorage.setItem(k,v),securityLog:()=>{}};if(!(id in deps))throw Error(id);return deps[id]}});return module.exports}
 const lib=load('src/services/memoryLibrary.ts',{zustand:{create},'../utils/id.js':{createId}})
 const reply=load('src/services/chat/reply.ts')
 const context=load('src/services/chat/context.ts',{'../memory.js':{useMemory:{getState:()=>({coreAnchors:[]})}},'./recall.js':{recallRounds:()=>[]},'./reply.js':reply})
 const diag=load('src/services/api/cacheDiagnostics.ts',{zustand:{create}})
 let calls=[],fail=false
-const smart=load('src/services/chat/smartMemory.ts',{'../memoryLibrary.js':lib,'./reply.js':reply,'../api/client.js':{streamMessage:async function*(key,body,signal,tag){calls.push({key,body,tag});if(fail)throw Error('network');const candidate=JSON.parse(body.messages[0].content).items.find(x=>x.text.includes('十六岁'));yield {type:'content_block_delta',delta:{type:'text_delta',text:JSON.stringify(candidate?[candidate.id,'fabricated-id']:[])}};yield {type:'message_delta',delta:{stop_reason:'end_turn'}};yield {type:'message_stop'}}}})
+const smart=load('src/services/chat/smartMemory.ts',{'../memoryLibrary.js':lib,'./reply.js':reply,'../api/client.js':{streamMessage:async function*(key,body,signal,tag){calls.push({key,body,tag});if(fail===true)throw Error('network');const candidate=JSON.parse(body.messages[0].content).items.find(x=>x.text.includes('十六岁'));yield {type:'content_block_delta',delta:{type:'text_delta',text:JSON.stringify(candidate?(fail==='invalid'?[candidate.id,'fabricated-id']:[candidate.id]):[])}};yield {type:'message_delta',delta:{stop_reason:'end_turn'}};yield {type:'message_stop'}}}})
 const id='a',g=lib.privateLibraryId(id),other=lib.privateLibraryId('b'),data=()=>lib.useMemoryLibrary.getState()
 const add=(text,tier='archive',group=g)=>{lib.saveMemoryEntry(text,'manual',undefined,group,tier);return data().entries.at(-1).id}
 lib.setLibraryEnabled(true)
@@ -32,7 +32,12 @@ const body=(mode,h,q,s,summary='')=>{const auth=lib.archiveAuthorizer(data(),id)
 ;(async()=>{
  const candidates=lib.dynamicMemoryEntries(data(),id);const result=await smart.smartSelect('fake',candidates,'过去的回忆','',new AbortController().signal,id)
  assert.ok(result.ids.includes(school));assert.ok(!result.ids.includes('fabricated-id'));assert.ok(calls.every(c=>c.tag.kind==='auxiliary'&&c.body.model==='deepseek-flash'));assert.ok(calls.length<=2);assert.ok(calls.every(c=>!JSON.stringify(c.body).includes('十六岁秘密')))
- fail=true;const fallback=await smart.smartSelect('fake',candidates,'过去的回忆','',new AbortController().signal,id);assert.ok(fallback.notes.some(x=>x.includes('回退')||x.includes('本地检索')));assert.equal(fallback.calls,1)
+ fail='invalid'
+ const invalid=await smart.smartSelect('fake',candidates,'过去的回忆','',new AbortController().signal,id)
+ assert.equal(invalid.status,'failed')
+ assert.equal(invalid.ids.length,0)
+ assert.ok(invalid.fallbackIds.includes(school))
+ fail=true;const fallback=await smart.smartSelect('fake',candidates,'过去的回忆','',new AbortController().signal,id);assert.equal(fallback.status,'failed');assert.ok(fallback.fallbackIds.includes(school));assert.equal(fallback.calls,1)
  assert.ok(smart.smartBatches(candidates,'"'.repeat(5000),'\\'.repeat(5000)).every(b=>new TextEncoder().encode(b.input).length<=16000))
  assert.doesNotMatch(smart.recentMemoryContext([u(1,'私密排除'),a(1,'私密答案'),u(2,'校园线索'),a(2,'学校经历')],new Set(['u1'])),/私密/)
  for(const mode of ['standard','natural','pure']){

@@ -1,5 +1,5 @@
 // Actual budget modules; all usage values below are synthetic. No network or API key.
-const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),ts=require('typescript')
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),ts=require(process.env.WHITE_TEST_TYPESCRIPT || 'typescript')
 const root=process.env.WHITE_BUDGET_ROOT||path.resolve(__dirname,'../src/services/api')
 function load(name,deps={}){const x=ts.transpileModule(fs.readFileSync(path.join(root,name+'.ts'),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS},reportDiagnostics:true});assert.equal(x.diagnostics.filter(d=>d.category===ts.DiagnosticCategory.Error).length,0);const m={exports:{}};vm.runInNewContext(x.outputText,{module:m,exports:m.exports,require:id=>{if(!(id in deps))throw Error(id);return deps[id]}});return m.exports}
 const b=load('requestBudget'),w=load('windowBudget',{'./requestBudget.js':b});let n=0
