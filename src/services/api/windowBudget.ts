@@ -11,7 +11,7 @@ const safeNumber = (n:unknown):n is number => typeof n==='number' && Number.isFi
 export const firstInputCount = (u?:MessageUsage):number|undefined => {
   if(!u || ![u.input_tokens,u.cache_creation_input_tokens,u.cache_read_input_tokens].every(safeNumber))return undefined
   const n=u.input_tokens+u.cache_creation_input_tokens+u.cache_read_input_tokens
-  return n>0?n:undefined
+  return Number.isSafeInteger(n) && n>0?n:undefined
 }
 // Only opaque fingerprints and numeric estimates are retained, not file IDs, URLs or signatures.
 // Local comparison hint, never an authorization or cryptographic proof.

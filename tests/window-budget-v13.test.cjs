@@ -13,6 +13,7 @@ const plain=mk([text]);const config=w.windowConfig({injection:'standard',retriev
 const evidence=(body,files=[])=>w.windowEvidence(body,b.measureRequest(body),files,config)
 const e=evidence(docs,[doc]),p=evidence(plain);const frozen=JSON.stringify(docs)
 const row=(ev,body,extra={})=>({kind:'chat',scope,model:'deepseek-flash',status:'complete',at:1,budget:b.measureRequest(body),windowEvidence:ev,runtimeTools:false,...extra})
+eq(w.firstInputCount({input_tokens:Number.MAX_SAFE_INTEGER,cache_creation_input_tokens:1,cache_read_input_tokens:0}),undefined)
 eq(w.firstInputCount({input_tokens:20,cache_creation_input_tokens:2,cache_read_input_tokens:78,output_tokens:0}),100)
 eq(w.firstInputCount({input_tokens:20,cache_creation_input_tokens:-2,cache_read_input_tokens:78}),undefined)
 eq(w.documentAllowance(doc),400000)
