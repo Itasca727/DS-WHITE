@@ -288,8 +288,7 @@ export const buildMemoryAwareRequest = (
   reminder:string|undefined, session:Session|undefined, mode:'standard'|'natural'|'pure',
   fixed:string, summary:string, memory:RequestArchive
 ) => {
-  const natural=mode==='natural', pure=mode==='pure'
-  const opening=[...(natural?[fixed,summary]:[]),memory.opening].filter(Boolean).join('\n\n')
-  const built=buildRequestMessages(history,question,prefix,thinking,reminder,session,pure?undefined:{...memory,opening})
-  return {messages:built.messages,system:pure||natural?base:[base,summary,built.system,fixed].filter(Boolean).join('\n\n')}
+  const opening=mode==='pure'?'':[fixed,summary,memory.opening].filter(Boolean).join('\n\n')
+  const built=buildRequestMessages(history,question,prefix,thinking,reminder,session,{...memory,opening,current:mode==='pure'?'':memory.current})
+  return {messages:built.messages,system:base}
 }

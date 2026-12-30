@@ -25,10 +25,10 @@ export const PrivacyPanel=({onChatImport}:{onChatImport:(file:File)=>void})=>{
         const data=await decryptBackup(await r.file.text(),p,r.kind)
         if(r.kind==='chat'){onChatImport(new File([decodeBackupBlob(data)],'white-decrypted-chat.zip',{type:'application/zip'}));setNotice('已解密；仍需在原聊天导入确认框中确认替换。')}
         else if(r.kind==='memory'){const n=importMemoryLibrary(data);setNotice(`已合并 ${n} 条记忆（默认停用）`)}
-        else{importFavorites(data);setNotice('收藏已合并')}
+        else{await importFavorites(data);setNotice('收藏已合并')}
         securityLog('导入加密备份 · '+r.kind)
       }else{
-        const data=r.kind==='memory'?exportMemoryLibrary():r.kind==='favorites'?exportFavorites():await encodeBackupBlob((await exportHistory()).blob)
+        const data=r.kind==='memory'?exportMemoryLibrary():r.kind==='favorites'?await exportFavorites():await encodeBackupBlob((await exportHistory()).blob)
         const encrypted=await encryptBackup(data,p,r.kind)
         const saved=await saveFile(new File([encrypted],`white-${r.kind}.whiteenc`,{type:'application/json'}))
         if(saved){securityLog('导出加密备份 · '+r.kind);setNotice('已生成加密备份')}else setNotice('已取消保存')

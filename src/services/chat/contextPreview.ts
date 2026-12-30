@@ -6,7 +6,7 @@ import { buildMemoryAwareRequest } from './context.js'
 import { getVisibleMessages } from './branches.js'
 import { validCompaction,validManualCompaction,withoutCompacted,compactionSystem,manualRounds } from './compaction.js'
 import { getContextRounds,getReplyText, type RequestArchive } from './reply.js'
-import { activeMemoryLibraries,archiveAuthorizer,archiveSnapshotText,fixedSnapshotEntries,fixedSnapshotAuthorizer,newFixedSnapshot,fixedSnapshotText,STABLE_MEMORY_RULE,reuseHistoricalArchive,memoryLibraryStaticSystem,snapshotArchive,useMemoryLibrary,memoryPreference,fixedPersonaEntries,fixedPersonaText } from '../memoryLibrary.js'
+import { activeMemoryLibraries,archiveAuthorizer,archiveSnapshotText,fixedSnapshotEntries,fixedSnapshotText,snapshotArchive,useMemoryLibrary,memoryPreference } from '../memoryLibrary.js'
 import { selectCompactionRecall,compactionRecallAuthorizer,compactionRecallText } from './compactionRecall.js'
 import { recentMemoryContext } from './smartMemory.js'
 import { createLatestReminder } from './latestReminder.js'
@@ -30,23 +30,20 @@ export const buildAccountedRequest=(...args:[...head:Parameters<typeof buildMemo
 export const previewContextRequest=(session:Session,question:UserMessage,model:CreateMessageRequest['model']='deepseek-flash',thinking?:boolean,search?:boolean,historyOverride?:Message[],prefix?:AssistantMessage)=>{
   const settings=useSettings.getState(),rawData=useMemoryLibrary.getState(),p=memoryPreference(rawData,session.id),pure=p.injection==='pure'
   const visible=historyOverride??getVisibleMessages(session),excluded=new Set(session.contextExcluded??[])
-  const auto=!pure&&settings.autoCompact?validCompaction(session,visible):undefined
-  const afterAuto=withoutCompacted(visible,auto),manual=pure?undefined:validManualCompaction(session,afterAuto)
+  const auto=!pure&&p.readSummary!==false?validCompaction(session,visible):undefined
+  const afterAuto=withoutCompacted(visible,auto),manual=pure||p.readSummary===false?undefined:validManualCompaction(session,afterAuto)
   const history=withoutCompacted(afterAuto,manual),covered=new Set([...(auto?.msgIds??[]),...(manual?.msgIds??[])])
   const summary=[compactionSystem(auto),compactionSystem(manual)].filter(Boolean).join('\n\n')
   const data=withoutLinkedMemories(rawData,session.id,new Set([...(auto?.blocks??[]),...(manual?.blocks??[])].flatMap(b=>b.memoryKey?[b.memoryKey]:[])))
   const live=getContextRounds(history).filter(([u])=>!excluded.has(u.id)&&(u.content||u.files.some(f=>(f.serverId&&!f.unsupported)||f.unsupported)))
-  const recent=recentMemoryContext(visible,excluded),archiveAuth=archiveAuthorizer(data,session.id),recallAuth=compactionRecallAuthorizer(visible,covered,session)
+  const recent=recentMemoryContext(visible,excluded,question.content),archiveAuth=archiveAuthorizer(data,session.id),recallAuth=compactionRecallAuthorizer(visible,covered,session)
   const archive=pure?undefined:archiveAuth(prefix?prefix.memoryArchive:snapshotArchive(data,session.id,question.content,recent,[],p.pinned,p.retrieval==='all'))
-  const currentArchive=pure||prefix||p.reuseArchive===false?archive:reuseHistoricalArchive(archive,live.map(([,a])=>archiveAuth(a.memoryArchive)),p.pinned).snapshot
+  const currentArchive=archive
   const currentRecall=pure?undefined:recallAuth(prefix?prefix.compactionRecall:selectCompactionRecall(visible,covered,question.content,session,recent))
-  const fixed=pure?[]:fixedSnapshotEntries(data,session.id),appendFixed=!pure&&p.cachePolicy!=='legacy',authFixed=fixedSnapshotAuthorizer(fixed)
-  const fixedDelta=appendFixed?(prefix?authFixed(prefix.memoryFixed):newFixedSnapshot(fixed,live.map(([,a])=>authFixed(a.memoryFixed)))):undefined
-  const fixedText=pure?'':appendFixed?(data.enabled&&p.injection==='standard'?STABLE_MEMORY_RULE:''):memoryLibraryStaticSystem(data,session.id)
-  const opening=pure||appendFixed?'':fixedPersonaText(fixedPersonaEntries(data,session.id))
+  const fixed=pure?[]:fixedSnapshotEntries(data,session.id)
   const compression=compressedSourceStats(visible,covered,excluded)
-  const built=buildAccountedRequest('该助手为DeepSeek，由深度求索公司创造。',history,question,prefix,thinking??settings.thinking,prefix?prefix.latestReminder:createLatestReminder(settings),session,p.injection,fixedText,summary,{
-    opening,compression,previousRecall:a=>compactionRecallText(recallAuth(a.compactionRecall)),currentRecall:compactionRecallText(currentRecall),previous:a=>[appendFixed?fixedSnapshotText(authFixed(a.memoryFixed)):'',archiveSnapshotText(archiveAuth(a.memoryArchive)),compactionRecallText(recallAuth(a.compactionRecall))].filter(Boolean).join('\n\n'),current:[appendFixed?fixedSnapshotText(fixedDelta):'',archiveSnapshotText(currentArchive),compactionRecallText(currentRecall)].filter(Boolean).join('\n\n')})
+  const built=buildAccountedRequest('该助手为DeepSeek，由深度求索公司创造。',history,question,prefix,thinking??settings.thinking,prefix?prefix.latestReminder:createLatestReminder(settings),session,p.injection,fixedSnapshotText(fixed),summary,{
+    toolHistory:p.toolHistory!==false&&!p.privateMode,compression,previous:()=>'',currentRecall:compactionRecallText(currentRecall),current:[archiveSnapshotText(currentArchive),compactionRecallText(currentRecall)].filter(Boolean).join('\n\n')})
   const tools:CreateMessageRequest['tools']=p.privateMode?[]:[{type:'deepseek_read_url',name:'deepseek_read_url'}]
   if(!p.privateMode&&(search??settings.search))tools.push({type:'deepseek_web_search',name:'deepseek_web_search'})
   const body:CreateMessageRequest={model,system:built.system,messages:built.messages,thinking:{type:(thinking??settings.thinking)?'enabled':'disabled'},safety_check:{level:'high'},tools}

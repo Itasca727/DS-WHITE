@@ -16,6 +16,10 @@ const source=([u,a]:Round)=>`用户：${u.content}\n助手：${getReplyText(a)}`
 const available=(history:Message[],covered:ReadonlySet<string>,session?:Session)=>{
   if(session?.compactionRecallEnabled===false || !covered.size)return []
   const excluded=new Set(session?.contextExcluded ?? [])
+  // Inter is summary-only by default. Enable retrieval explicitly to revisit skipped turns.
+  if(session?.compactionRecallEnabled!==true)for(const block of session?.compaction?.blocks??[]){
+    if(block.inter)for(const id of block.msgIds)excluded.add(id)
+  }
   return getContextRounds(history).filter(([u])=>covered.has(u.id)&&!excluded.has(u.id))
 }
 /** V10: current question gets higher weight than recent turns; retain whole short exchanges,

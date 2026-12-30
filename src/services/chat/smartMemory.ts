@@ -1,9 +1,9 @@
 import { streamMessage } from '../api/client.js'
 import { rankMemory, type MemoryEntry } from '../memoryLibrary.js'
-import { getContextRounds, getReplyText } from './reply.js'
+import { getContextRounds, followsTopic } from './reply.js'
 import type { Message } from './types.js'
-export const recentMemoryContext = (history:Message[], excluded:ReadonlySet<string>) => getContextRounds(history)
-  .filter(([u])=>!excluded.has(u.id)).slice(-4).map(([u,a])=>`用户：${u.content.slice(-500)}\n助手：${getReplyText(a).slice(-500)}`).join('\n').slice(-3500)
+export const recentMemoryContext = (history:Message[], excluded:ReadonlySet<string>,query='') => followsTopic(query)?getContextRounds(history)
+  .filter(([u])=>!excluded.has(u.id)).slice(-2).map(([u])=>u.content.slice(-300)).join('\n'):''
 const bytes=(text:string)=>new TextEncoder().encode(text).length
 const clip=(text:string,n:number)=>{let result='',size=0;for(const ch of text){size+=bytes(ch);if(size>n)break;result+=ch}return result}
 export const smartBatches = (entries:MemoryEntry[],query:string,recent:string,vectors?:Record<string,number>) => {

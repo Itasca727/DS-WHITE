@@ -1,6 +1,6 @@
 /** Optional device-local vault. No external service, no password recovery. */
 const VAULT='white:privacy-vault:v9'
-const KEYS=['white:memory-library:v1','white:memory-tasks:v2','white:reply-favorites:v3','chat-demo:api-key'] as const
+const KEYS=['white:memory-library:v1','white:memory-tasks:v2','white:reply-favorites:v3','white:reply-favorite-groups:v3','white:pro:index:1','white:pro:undo:1','chat-demo:api-key'] as const
 const LOG='white:security-log:v9'
 const ITERATIONS=600000
 const encode=(s:string)=>new TextEncoder().encode(s)

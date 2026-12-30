@@ -1,14 +1,15 @@
 import { protectedGet, protectedSet } from '../privacyVault.js'
 import { create } from 'zustand'
 import { createId } from '../../utils/id.js'
-import { MAX_ENTRY_CHARS, saveMemoryDraftEntry, activeMemoryLibraries, useMemoryLibrary, privateLibraryId, registerMemoryLibrary, type MemoryTier } from '../memoryLibrary.js'
+import { getReplyText } from "./reply.js"
+import { memoryPreference, MAX_ENTRY_CHARS, saveMemoryDraftEntry, activeMemoryLibraries, useMemoryLibrary, privateLibraryId, registerMemoryLibrary, type MemoryTier } from '../memoryLibrary.js'
 import { buildSummaryBatches, DEFAULT_SUMMARY_PROMPT, generateSummaryBatch, isSummaryTooLong, memorySummaryRounds, type SummaryRound } from './memorySummary.js'
 import type { Session } from './types.js'
 
 type Job = { id: string; sessionId: string; libraryId?: string; kind: 'manual' | 'auto'; queue: string[]; done: number; prompt: string; error?: string }
 type Draft = { id: string; sessionId: string; libraryId?: string; jobId: string; kind: Job['kind']; batch: number; text: string; createdAt: number }
 type AutoConfig = { enabled: boolean; every: number; seen: string[]; pending: string[] }
-type Data = { jobs: Record<string, Job>; drafts: Draft[]; auto: Record<string, AutoConfig>; prompt: string }
+type Data = { diaryDays?:Record<string,string>; jobs: Record<string, Job>; drafts: Draft[]; auto: Record<string, AutoConfig>; prompt: string }
 type State = Data & { running: Record<string, boolean> }
 const KEY = 'white:memory-tasks:v2'
 const empty = (): Data => ({ jobs: {}, drafts: [], auto: {}, prompt: DEFAULT_SUMMARY_PROMPT })
@@ -22,7 +23,7 @@ const load = (): Data => {
 export const useMemoryTasks = create<State>(() => ({ ...load(), running: {} }))
 const commit = (patch: Partial<Data>) => {
   const { jobs, drafts, auto, prompt } = useMemoryTasks.getState()
-  const next = { jobs, drafts, auto, prompt, ...patch }
+  const next = { jobs, drafts, auto, prompt, diaryDays:useMemoryTasks.getState().diaryDays, ...patch }
   protectedSet(KEY, JSON.stringify(next))
   useMemoryTasks.setState(next)
 }
@@ -89,7 +90,13 @@ export const resumeMemoryJob = async (sessionId: string, apiKey: string) => {
         piece += char
       }
       if (piece) parts.push(piece)
-      const drafts = parts.map((part): Draft => ({ id: createId(), sessionId, libraryId: job.libraryId ?? privateLibraryId(sessionId), jobId: job.id, kind: job.kind, batch: job.done + 1, text: part, createdAt: Date.now() }))
+      const target=job.libraryId??privateLibraryId(sessionId)
+      const seen=new Set([...latest.drafts.filter(d=>d.sessionId===sessionId&&d.libraryId===target),...useMemoryLibrary.getState().entries.filter(e=>e.libraryId===target&&target===privateLibraryId(sessionId)&&e.meta?.status!=='outdated')].map(x=>x.text.trim()))
+      const facts=parts.flatMap(part=>part.split(/\r?\n/)).map(line=>line.replace(/^\s*(?:[-*•]|\d+[.、)])\s*/,'').trim()).filter(t=>{
+        if(!t||t==='NONE'||seen.has(t))return false
+        seen.add(t);return true
+      })
+      const drafts = facts.map((part): Draft => ({ id: createId(), sessionId, libraryId: job.libraryId ?? privateLibraryId(sessionId), jobId: job.id, kind: job.kind, batch: job.done + 1, text: part, createdAt: Date.now() }))
       const jobs = { ...latest.jobs }
       if (job.queue.length === 1) delete jobs[sessionId]
       else jobs[sessionId] = { ...job, queue: job.queue.slice(1), done: job.done + 1, error: undefined }
@@ -142,6 +149,27 @@ export const removeMemoryDraft = (id: string) => commit({ drafts: useMemoryTasks
 export const acceptMemoryDraft = (id: string, enabled: boolean, tier: MemoryTier = 'archive') => {
   const draft = useMemoryTasks.getState().drafts.find(d => d.id === id)
   if (!draft) return
-  saveMemoryDraftEntry(draft.id, draft.text, enabled, draft.libraryId ?? privateLibraryId(draft.sessionId), tier)
+  saveMemoryDraftEntry(draft.id, draft.text, enabled, draft.libraryId ?? privateLibraryId(draft.sessionId), tier,draft.jobId.startsWith('diary:')?{importance:'B',kind:'diary',title:draft.jobId.slice(6)+' 日记',to:Date.parse(draft.jobId.slice(6)+'T12:00:00')}:undefined)
   removeMemoryDraft(id)
+}
+
+// Run once on the first completed chat of the next local day. Never apply the draft automatically.
+export async function yesterdayDiary(s:Session,key:string){
+  const pref=memoryPreference(useMemoryLibrary.getState(),s.id)
+  if(!pref.autoDiary||pref.injection==='pure'||!key.trim())return
+  const date=new Date()
+  date.setDate(date.getDate()-1)
+  const day=date.toLocaleDateString('sv-SE')
+  const state=useMemoryTasks.getState()
+  if(state.diaryDays?.[s.id]===day)return
+  const source=memorySummaryRounds(s).filter(([u])=>!u.files.length&&new Date(u.createdAt).toLocaleDateString('sv-SE')===day)
+    .map(([u,a])=>'用户：'+u.content+'\n回复：'+getReplyText(a)).join('\n\n')
+  if(!source||new TextEncoder().encode(source).length>22000)return
+  const libraryId=privateLibraryId(s.id)
+  registerMemoryLibrary(libraryId)
+  commit({diaryDays:{...state.diaryDays,[s.id]:day}})
+  const text=await generateSummaryBatch(source,key,AbortSignal.timeout(90000),'写一篇简短日记，保留当天实际发生的事情和待办，不做心理分析。')
+  if(!memoryPreference(useMemoryLibrary.getState(),s.id).autoDiary||text.trim()==='NONE')return
+  const draft:Draft={id:createId(),jobId:'diary:'+day,sessionId:s.id,libraryId,kind:'auto',batch:1,text:day+' 日记\n'+text,createdAt:Date.now()}
+  commit({drafts:[...useMemoryTasks.getState().drafts,draft]})
 }

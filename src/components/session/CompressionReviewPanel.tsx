@@ -10,7 +10,8 @@ import { validCompaction,validManualCompaction,withoutCompacted,compactionSource
 import { eligibleReviewRounds,resolveReviewRounds,reviewCounts,reviewMode,type ReviewGroup,type ReviewMode } from '../../services/chat/reviewCompaction.js'
 import { applyReviewV131,chooseAllReviewV131,chooseReviewV131,decideReviewV131,discardReviewV131,editReviewV131,prepareReviewV131,protectReviewV131,splitReviewV131,restoreCompression,setCompactionPaused,setCompactionProfile,setCompactionRecallEnabled,setReviewModeV131,startReviewV131,stopReviewV131,useChatStore } from '../../services/chat/store.js'
 import { useSettings,setAutoCompact } from '../../services/settings.js'
-import { useMemoryLibrary,memoryPreference } from '../../services/memoryLibrary.js'
+import { manualInter,editInter,interAvailable,useInterProgress,stopInter } from '../../services/chat/store.js'
+import { useMemoryLibrary,memoryPreference,setMemoryPreference } from '../../services/memoryLibrary.js'
 import type { Session } from '../../services/chat/types.js'
 import styles from './ContextPanel.module.css'
 import './WhiteV131.css'
@@ -27,7 +28,7 @@ export const CompressionReviewPanel=({session}:{session:Session})=>{
   const history=useMemo(()=>getVisibleMessages(session),[session]),rounds=useMemo(()=>getContextRounds(history),[history])
   const busy=useChatStore(s=>Boolean(s.streaming[id])),compacting=useChatStore(s=>Boolean(s.compacting[id])),progress=useChatStore(s=>s.reviewProgressV131[id])
   const pure=useMemoryLibrary(d=>memoryPreference(d,id).injection==='pure'),auto=useSettings(s=>s.autoCompact)
-  const [target,setTarget]=useState('100'),[filter,setFilter]=useState('all'),[open,setOpen]=useState<string|null>(null),[tab,setTab]=useState('summary'),[edit,setEdit]=useState<string|null>(null),[notice,setNotice]=useState(''),[working,setWorking]=useState(false),[now,setNow]=useState(Date.now),[page,setPage]=useState(0)
+  const [target,setTarget]=useState('10'),[filter,setFilter]=useState('all'),[open,setOpen]=useState<string|null>(null),[tab,setTab]=useState('summary'),[edit,setEdit]=useState<string|null>(null),[notice,setNotice]=useState(''),[working,setWorking]=useState(false),[now,setNow]=useState(Date.now),[page,setPage]=useState(0)
   const disabled=busy||working||pure
   useEffect(()=>{if(!compacting)return;const t=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(t)},[compacting])
   useEffect(()=>{setPage(0);setOpen(null);setEdit(null)},[job?.id,filter])
@@ -44,13 +45,37 @@ export const CompressionReviewPanel=({session}:{session:Session})=>{
   const editGroup=job?.groups.find(g=>g.id===open)
   const gain=job?.groups.filter(g=>g.state==='applied'&&g.draft).reduce((n,g)=>n+Math.max(0,netGain(g.before,estimateTokens(g.draft??''))),0)??0
   const bad=job?.groups.filter(g=>g.state==='draft'&&g.issue).reduce((n,g)=>n+g.refs.length,0)??0
+  const pref=memoryPreference(library,id),inter=pref.strategy!=='pro'
+  const recall=session.compactionRecallEnabled??!inter
+  const ip=useInterProgress(state=>state[id])
+  const [editor,setEditor]=useState<{index:number;text:string;source:NonNullable<Session['compaction']>}|null>(null)
+  const available=useMemo(()=>interAvailable(session,history).length,[session,history])
   const planned=Math.min(rounds.length,Math.max(0,Number(target)||0))
   return <section className={styles.card+' w131-review'}>
     <div className="w131-head"><h3 className={styles.cardTitle}>历史整理</h3><span>{saved} 轮档案</span></div>
     <div className="w131-head"><label>自动整理</label><button type="button" role="switch" aria-checked={auto} aria-label="自动整理" disabled={busy} className={styles.switch+(auto?' '+styles.switchOn:'')} onClick={()=>{if(auto||window.confirm('开启所有会话的自动整理？接近容量时会调用 API。'))setAutoCompact(!auto)}}><span/></button></div>
-    <div className="w131-head"><label htmlFor="w131-mode">自动审核</label><select id="w131-mode" value={reviewMode(session)} disabled={disabled} onChange={e=>{const mode=e.target.value as ReviewMode;if(mode==='manual'||window.confirm('自动通过合格档案？原文保留，可恢复；自动校验不保证语义完整。'))setReviewModeV131(id,mode)}}>{Object.entries(modes).map(([v,label])=><option key={v} value={v}>{label}</option>)}</select></div>
+    <div className="w131-head"><label htmlFor="strategy">压缩方式</label>
+      <select id="strategy" disabled={busy} value={inter?'inter':'pro'} onChange={e=>setMemoryPreference(id,{strategy:e.target.value==='pro'?'pro':'inter'})}>
+        <option value="inter">Inter 轻量压缩</option><option value="pro">Pro 高保真审核</option>
+      </select>
+    </div>
+    <label><input type="checkbox" disabled={busy||pure} checked={!pure&&pref.readSummary!==false} onChange={e=>setMemoryPreference(id,{readSummary:e.target.checked})}/> 读取已有摘要（关闭后发送原文）</label>
+    {inter&&<>
+      <small>每批最多 10 轮，保留最近 4 轮。无事件可跳过，旧摘要不重写。自动触发后直接生效。可整理 {available} 轮。</small>
+      <div className="w131-head"><input aria-label="Inter 轮数" style={{width:85}} type="number" min={10} max={available} value={target} onChange={e=>setTarget(e.target.value)}/>
+      <button disabled={disabled} onClick={()=>setTarget(String(available))}>全部可选</button>
+      <button disabled={disabled||pref.readSummary===false||available<10||!(Number(target)>=10&&Number(target)<=available)} onClick={()=>{if(window.confirm('调用 API 提取事件并应用，可能产生费用。继续？'))void run(()=>manualInter(id,Number(target)))}}>立即压缩</button></div>
+      {ip&&<div role="status">{ip.detail}{ip.status==='running'&&<><progress value={ip.percent} max={100}/><button onClick={()=>stopInter(id)}>停止</button></>}</div>}
+      {job&&<small>切换至 Pro 可查看已有审核任务。</small>}
+    </>}
+    {session.compaction?.blocks?.map((b,i)=>b.inter&&<details key={b.createdAt+':'+i}>
+      <summary>Inter · {b.msgIds.length} 轮 · {b.text.length} 字符</summary>
+      {editor?.index===i&&editor.source===session.compaction?<><textarea style={{width:'100%'}} rows={8} value={editor.text} onChange={e=>setEditor({...editor,text:e.target.value})}/>
+      <button disabled={disabled} onClick={()=>void run(async()=>{await editInter(id,editor.source,i,editor.text);setEditor(null)})}>保存修改</button><button onClick={()=>setEditor(null)}>取消</button></>:<><div style={{whiteSpace:'pre-wrap'}}>{b.text||'本批无实质事件'}</div><button disabled={disabled||pref.readSummary===false||activeAuto!==session.compaction} onClick={()=>setEditor({index:i,text:b.text,source:session.compaction!})}>编辑摘要</button></>}
+    </details>)}
+    {!inter&&<div className="w131-head"><label htmlFor="w131-mode">自动审核</label><select id="w131-mode" value={reviewMode(session)} disabled={disabled} onChange={e=>{const mode=e.target.value as ReviewMode;if(mode==='manual'||window.confirm('自动通过合格档案？原文保留，可恢复；自动校验不保证语义完整。'))setReviewModeV131(id,mode)}}>{Object.entries(modes).map(([v,label])=><option key={v} value={v}>{label}</option>)}</select></div>}
     <div className="w131-head"><label>当前会话</label><button type="button" disabled={disabled} onClick={()=>setCompactionPaused(id,!session.compactionPaused)}>{session.compactionPaused?'恢复自动整理':'暂停自动整理'}</button></div>
-    <div className="w131-head"><label htmlFor="w131-profile">保真度</label><select id="w131-profile" value={session.compactionProfile??'detail'} disabled={disabled||!!job} onChange={e=>setCompactionProfile(id,e.target.value==='balanced'?'balanced':'detail')}><option value="detail">细节优先</option><option value="balanced">均衡节省</option></select></div>
+    {!inter&&<><div className="w131-head"><label htmlFor="w131-profile">保真度</label><select id="w131-profile" value={session.compactionProfile??'detail'} disabled={disabled||!!job} onChange={e=>setCompactionProfile(id,e.target.value==='balanced'?'balanced':'detail')}><option value="detail">细节优先</option><option value="balanced">均衡节省</option></select></div>
     {!job?<><div className="w131-head"><span>最早轮次</span><div className={styles.stepper}><button type="button" onClick={()=>setTarget(String(Math.max(0,planned-1)))}>−</button><input aria-label="整理轮数" inputMode="numeric" value={target} onChange={e=>setTarget(e.target.value.replace(/\D/g,'').slice(0,6))}/><button type="button" onClick={()=>setTarget(String(Math.min(rounds.length,planned+1)))}>+</button></div><span>轮</span></div>
       <div className={styles.quick}>{[50,100,500,800,1000].map(n=><button key={n} type="button" className={planned===Math.min(n,rounds.length)?styles.quickOn:undefined} onClick={()=>setTarget(String(Math.min(n,rounds.length)))}>{n}</button>)}</div>
       <button className="w131-primary" type="button" disabled={disabled||planned===0} onClick={()=>void run(()=>prepareReviewV131(id,planned))}>预审 {fmt(planned)} 轮</button>
@@ -78,7 +103,8 @@ export const CompressionReviewPanel=({session}:{session:Session})=>{
       {groups.length>20&&<div className="w131-actions"><button type="button" disabled={page===0} onClick={()=>setPage(p=>p-1)}>上一页</button><span>{page+1}/{Math.ceil(groups.length/20)}</span><button type="button" disabled={(page+1)*20>=groups.length} onClick={()=>setPage(p=>p+1)}>下一页</button></div>}
       {groups.length===0&&<small>暂无记录</small>}
     </>}
-    <div className="w131-head"><label>原文召回</label><button type="button" role="switch" aria-label="原文召回" aria-checked={session.compactionRecallEnabled!==false} className={styles.switch+(session.compactionRecallEnabled!==false?' '+styles.switchOn:'')} disabled={busy} onClick={()=>setCompactionRecallEnabled(id,session.compactionRecallEnabled===false)}><span/></button></div>
+    </>}
+    <div className="w131-head"><label>原文召回{session.compactionRecallEnabled===undefined?'（默认只回查 Pro）':''}</label><button type="button" role="switch" aria-label="原文召回" aria-checked={recall} className={styles.switch+(recall?' '+styles.switchOn:'')} disabled={busy} onClick={()=>setCompactionRecallEnabled(id,!recall)}><span/></button></div>
     <details className="w131-library"><summary>已归档 · {saved} 轮</summary>{(['auto','manual'] as const).flatMap(kind=>{const c=kind==='auto'?session.compaction:session.manualCompaction,active=kind==='auto'?activeAuto:activeManual;return (c?.blocks??[]).map((b,i)=>{const rs=rounds.filter(r=>{const k=b.msgIds.indexOf(r[0].id);return k>=0&&b.replyIds?.[k]===r[1].id&&b.sourceMarks?.[k]===compactionSourceMark(r)});return <details className="w131-group" key={`${kind}-${i}`}><summary>{kind==='auto'?'自动':'手动'} {i+1} · {b.msgIds.length} 轮 · {active?.blocks?.includes(b)?'有效':'失效'}</summary><pre>{b.text}</pre><details><summary>完整原文</summary><Original rounds={rs}/></details><button disabled={busy||working} type="button" onClick={()=>restore({kind:'block',source:kind,index:i})}>恢复原文</button></details>})})}</details>
     <details className="w131-library"><summary>回退记录 · {session.compactionVersions?.length??0}</summary><div className="w131-actions"><button type="button" disabled={busy||working||!session.compactionVersions?.length} onClick={()=>restore({kind:'version',index:session.compactionVersions!.length-1})}>回退上次</button><button type="button" disabled={busy||working||!(session.compaction||session.manualCompaction||session.safeManualRequested||job)} onClick={()=>restore({kind:'all'})}>恢复全部原文</button><button type="button" disabled={busy||working||!(session.manualCompaction||session.safeManualRequested||session.contextCompress)} onClick={()=>restore({kind:'manual'})}>仅恢复手动</button></div>{(session.compactionVersions??[]).map((v,i)=><div className="w131-head" key={i}><small>{new Date(v.createdAt).toLocaleString()} · {v.label}</small><button type="button" disabled={busy||working} onClick={()=>restore({kind:'version',index:i})}>恢复</button></div>)}</details>
     {pure&&<small>纯净模式 · 不整理</small>}{notice&&<div role="alert" className="w131-live">{notice}</div>}

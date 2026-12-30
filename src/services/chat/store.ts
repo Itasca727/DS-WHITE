@@ -1,3 +1,7 @@
+import type { Compaction,CompactionBlock } from './types.js'
+import { compactionSourceMark,compactionRoundTokens,canInterRound } from './compaction.js'
+import { verifyRequest } from './inter-core.js'
+import { summarizeRounds,type InterProgress } from './inter.js'
 import { withoutLinkedMemories,saveReviewedMemories } from '../memoryLibrary.js'
 import { flushVault } from '../privacyVault.js'
 import { semanticScores } from '../semanticIndex.js'
@@ -17,10 +21,10 @@ import { extractFileIds, getFileErrorCode, isRetryableApiError } from '../api/er
 import { cancelUpload, describeUploadError, uploadAttachment, useUploads } from '../attachments.js'
 import { UnsupportedImageError } from '../imageFormat.js'
 import { useSettings } from '../settings.js'
-import { activeMemoryLibraries, fixedSnapshotEntries, fixedSnapshotAuthorizer, newFixedSnapshot, fixedSnapshotText, STABLE_MEMORY_RULE, reuseHistoricalArchive, archiveAuthorizer, archiveSnapshotText, memoryLibraryStaticSystem, snapshotArchive, useMemoryLibrary, memoryPreference, dynamicMemoryEntries, privateLibraryId, saveMemoryEntry, MAX_ENTRY_CHARS, consumeMemoryPins, fixedPersonaEntries, fixedPersonaText } from '../memoryLibrary.js'
+import { activeMemoryLibraries, fixedSnapshotEntries,   fixedSnapshotText,   archiveAuthorizer, archiveSnapshotText,  snapshotArchive, useMemoryLibrary, memoryPreference, dynamicMemoryEntries, privateLibraryId, saveMemoryEntry, MAX_ENTRY_CHARS, consumeMemoryPins } from '../memoryLibrary.js'
 import { recentMemoryContext, smartSelect } from './smartMemory.js'
 import { selectCompactionRecall, compactionRecallAuthorizer, compactionRecallText } from './compactionRecall.js'
-import { noteMemoryReply } from './memoryTasks.js'
+import { yesterdayDiary,noteMemoryReply } from './memoryTasks.js'
 import { appendBranch, getVisibleMessages, normalizeSession, revealMessage, selectVersion } from './branches.js'
 import * as db from './db.js'
 import { deleteRoundsFromSession } from './deleteRounds.js'
@@ -638,7 +642,7 @@ export const setContextCompress = (id: string, count: number) => {
   if (get().importingHistory || deletingSessions.has(id) || getStreamController(id) || !getSession(id)) return
   const current=getSession(id)!
   const visible=getVisibleMessages(current)
-  const auto=useSettings.getState().autoCompact ? validCompaction(current,visible) : undefined
+  const auto=validCompaction(current,visible)
   const excluded=new Set(current.contextExcluded ?? [])
   const selected=getContextRounds(withoutCompacted(visible,auto)).filter(r=>!excluded.has(r[0].id)&&canCompactRound(r,current)).slice(0,Math.max(0,Math.floor(count)))
   const n=selected.length
@@ -828,6 +832,85 @@ const reviewWithLock=async<T,>(id:string,action:(controller:AbortController)=>Pr
     set(state=>({streaming:Object.fromEntries(Object.entries(state.streaming).filter(([sid,c])=>sid!==id||c!==controller))}));trimSessionCache()
   }
 }
+
+export const useInterProgress=create<Record<string,InterProgress>>(()=>({}))
+export const stopInter=(id:string)=>{
+  if(useInterProgress.getState()[id]?.status==='running')getStreamController(id)?.abort()
+}
+
+const commitInter=async(s:Session,next:Compaction,signal:AbortSignal)=>{
+  signal.throwIfAborted()
+  const id=s.id
+  if(!reviewTaskAllowed(id)||getSession(id)!==s||get().sessionSaveErrors[id])throw Error('会话已变化或尚未保存，请重试')
+  const fields=compressionFields(s)
+  updateSession(id,v=>({...v,compaction:next,compactionVersions:appendCompactionVersion(v,'Inter 变更前')}))
+  try{
+    await persist(id)
+    if(!getSession(id)||get().sessionSaveErrors[id])throw Error('压缩保存失败，已恢复原配置')
+  }catch(e){
+    if(getSession(id)?.compaction===next)updateSession(id,v=>({...v,...fields}))
+    throw e
+  }
+}
+const estimateInter=(s:Session,q:UserMessage,h:Message[])=>{
+  const preview=previewContextRequest(s,q,MODEL,undefined,undefined,h)
+  return measureRequest(preview.body,preview.parts).raw
+}
+const interQuestion=(id:string):UserMessage=>{
+  const draft=getDraft(id)
+  return {id:'inter-preview',role:'user',createdAt:Date.now(),content:draft.text,files:draft.attachments.map(a=>({id:a.id,serverId:'preview:'+a.id,name:a.file.name,size:a.file.size,mimeType:a.file.type,isImage:a.isImage}))}
+}
+export const interAvailable=(s:Session,h:Message[])=>{
+  const auto=validCompaction(s,h),rest=withoutCompacted(h,auto)
+  const manual=validManualCompaction(s,rest)
+  const excluded=new Set(s.contextExcluded??[])
+  return getContextRounds(withoutCompacted(rest,manual)).filter(([u])=>!excluded.has(u.id)).slice(0,-4).filter(r=>canInterRound(r,s))
+}
+async function runInter(s:Session,h:Message[],q:UserMessage,controller:AbortController,count?:number){
+  const id=s.id,signal=controller.signal
+  const report=(p:InterProgress)=>useInterProgress.setState({[id]:p})
+  try{
+    const key=useSettings.getState().apiKey
+    if(!key)throw Error('请先设置 API Key')
+    const pref=memoryPreference(useMemoryLibrary.getState(),id)
+    if(pref.readSummary===false||pref.injection==='pure')throw Error('请先启用摘要读取')
+    if(s.reviewJobV131?.groups.some(g=>['queued','running','draft','accepted','failed'].includes(g.state)))throw Error('请先处理未完成的 Pro 审核')
+    const old=validCompaction(s,h)
+    const available=interAvailable(s,h)
+    const before=estimateInter(s,q,h)
+    if(count!==undefined&&(!Number.isSafeInteger(count)||count<10||count>available.length))throw Error('可选 10 至 '+available.length+' 轮')
+    let n=count??0,remaining=before
+    if(count===undefined)while(n<available.length&&(n<10||remaining>300000))remaining-=compactionRoundTokens(available[n++])
+    const rounds=available.slice(0,n)
+    const next=await summarizeRounds(key,old,rounds,signal,report)
+    const fresh=next.text.slice(old?.text.length??0).replace(/^\n/,'')
+    const block:CompactionBlock={inter:true,text:fresh,msgIds:rounds.map(r=>r[0].id),replyIds:rounds.map(r=>r[1].id),sourceMarks:rounds.map(compactionSourceMark),createdAt:next.createdAt,coveredTokens:next.coveredTokens-(old?.coveredTokens??0)}
+    next.blocks=[...(old?.blocks??[]),block]
+    const after=estimateInter({...s,compaction:next},q,h)
+    verifyRequest(before,after,count===undefined?getCompactionTrigger():Infinity)
+    if(next.interStats)Object.assign(next.interStats,{requestBefore:before,requestAfter:after})
+    if(JSON.stringify(pref)!==JSON.stringify(memoryPreference(useMemoryLibrary.getState(),id))||(count===undefined&&!useSettings.getState().autoCompact))throw Error('设置已变化，请重试')
+    report({percent:95,status:'running',detail:'正在保存'})
+    await commitInter(s,next,signal)
+    report({percent:100,status:'success',detail:'已压缩 '+n+' 轮，跳过 '+next.interStats?.skipped+' 轮 · 预计 '+before+' → '+after+' tokens'})
+  }catch(e){report({percent:0,status:'failed',detail:signal.aborted?'已取消':e instanceof Error?e.message:'压缩失败'});throw e}
+}
+export const manualInter=(id:string,n:number)=>reviewWithLock(id,controller=>{
+  const s=getSession(id)!
+  return runInter(s,getVisibleMessages(s),interQuestion(id),controller,n)
+})
+export const editInter=(id:string,expected:Compaction,index:number,text:string)=>reviewWithLock(id,async controller=>{
+  const s=getSession(id)!,h=getVisibleMessages(s),q=interQuestion(id)
+  const block=expected.blocks?.[index]
+  if(!block?.inter||s.compaction!==expected||validCompaction(s,h)!==expected)throw Error('摘要或分支已变化，请检查有效版本')
+  if(text===block.text)return
+  if(!text.trim())throw Error('如需清除摘要，请使用恢复原文')
+  const blocks=expected.blocks!.map((b,i)=>i===index?{...b,text}:b)
+  const next={...expected,blocks,text:blocks.map(b=>b.text).filter(Boolean).join('\n'),editedAt:Date.now()}
+  if(estimateInter({...s,compaction:next},q,h)>=getCompactionTrigger())throw Error('修改后超出触发线，请精简摘要')
+  await commitInter(s,next,controller.signal)
+})
+
 export const startReviewV131=async(id:string)=>reviewWithLock(id,async controller=>{
   const s=getSession(id)!,job=s.reviewJobV131
   if(!job)throw new Error('请先预审范围')
@@ -1704,11 +1787,11 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         let compressedIds=new Set<string>()
         const preference=memoryPreference(useMemoryLibrary.getState(),sessionId)
         const pure=preference.injection==='pure'
-        const automatic = !pure && useSettings.getState().autoCompact
+        const automatic = !pure && preference.readSummary!==false && useSettings.getState().autoCompact
         const current = getSession(sessionId)
-        if(!pure&&current){
+        if(!pure&&current&&preference.readSummary!==false){
           if(current.manualPendingV12){updateSession(sessionId,s=>({...s,manualPendingV12:false}));persist(sessionId)}
-          const oldAuto=automatic?validCompaction(current,history):undefined
+          const oldAuto=validCompaction(current,history)
           const oldManual=validManualCompaction(current,withoutCompacted(history,oldAuto))
           const existingJob=current.reviewJobV131
           const unresolved=existingJob?.groups.some(g=>['queued','running','draft','accepted','failed'].includes(g.state))
@@ -1716,7 +1799,10 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             const excluded=new Set(current.contextExcluded??[])
             const budgetPreview=previewContextRequest(current,prepared.question,initial.model??MODEL,initial.thinking,initial.search,history,prepared.prefix)
             const predicted=assessWindow(budgetPreview.evidence,useCacheDiagnostics.getState().records,sessionId).high
-            if(predicted>getCompactionTrigger()){
+            if(predicted>getCompactionTrigger()&&preference.strategy!=='pro'){
+              try{await runInter(getSession(sessionId)!,history,prepared.question,controller)}
+              catch(error){controller.signal.throwIfAborted();updateSession(sessionId,s=>({...s,compactionPaused:true}));persist(sessionId);throw error}
+            }else if(predicted>getCompactionTrigger()){
               const rounds=pickRoundsToCompact(history,current,excluded,oldManual,Math.max(0,Math.ceil((predicted-getCompactionTrigger()+24_000)/0.35)))
               if(rounds.length){
                 try{
@@ -1736,7 +1822,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           }
           const latest=getSession(sessionId)
           if(!latest||automatic!==useSettings.getState().autoCompact||JSON.stringify(latest.contextExcluded??[])!==JSON.stringify(current.contextExcluded??[]))throw new Error('上下文设置已变化，请重试')
-          const auto=automatic?validCompaction(latest,history):undefined
+          const auto=validCompaction(latest,history)
           const afterAuto=withoutCompacted(history,auto),manual=validManualCompaction(latest,afterAuto)
           history=withoutCompacted(afterAuto,manual)
           compressedIds=new Set([...(auto?.msgIds??[]),...(manual?.msgIds??[])])
@@ -1744,7 +1830,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           for(const block of [...(auto?.blocks??[]),...(manual?.blocks??[])])if(block.memoryKey)linkedKeys.add(block.memoryKey)
         }
         let memoryData = withoutLinkedMemories(useMemoryLibrary.getState(),sessionId,linkedKeys)
-        const recent=recentMemoryContext(prepared.history,new Set(getSession(sessionId)?.contextExcluded??[]))
+        const recent=recentMemoryContext(prepared.history,new Set(getSession(sessionId)?.contextExcluded??[]),prepared.question.content)
+        let selectedIds:string[]=[]
         let notes=reply.memoryTrace?.notes??[], calls=reply.memoryTrace?.calls??0
         if (!archiveSelected) {
           let selected:string[]=[],policy:RetrievalDecision|undefined
@@ -1755,7 +1842,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           if(!pure&&!prepared.prefix&&preference.retrieval==='smart'&&dynamicMemoryEntries(memoryData,sessionId).length) {
             const candidates=dynamicMemoryEntries(memoryData,sessionId)
             const result=await smartSelect(useSettings.getState().apiKey??'',candidates,prepared.question.content,recent,controller.signal,sessionId,vectors)
-            selected=result.ids;notes=result.notes;calls=result.calls;policy=result
+            selectedIds=result.ids;selected=result.ids;notes=result.notes;calls=result.calls;policy=result
             // Respect edits, revocations and binding changes during asynchronous selection.
             memoryData=withoutLinkedMemories(useMemoryLibrary.getState(),sessionId,linkedKeys)
             const active=new Map(dynamicMemoryEntries(memoryData,sessionId).map(e=>[e.id,e.text]))
@@ -1773,29 +1860,16 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           reply={...reply,compactionRecall:pure?undefined:prepared.prefix ? prepared.prefix.compactionRecall : selectCompactionRecall(prepared.history,compressedIds,prepared.question.content,getSession(sessionId),recent)}
           recallSelected=true
         }
-        const currentRecall=pure?undefined:authorizeRecall(reply.compactionRecall)
+        const currentRecall=pure||preference.readSummary===false?undefined:authorizeRecall(reply.compactionRecall)
         const authorizeArchive = archiveAuthorizer(memoryData, sessionId)
-        let currentArchive = pure?undefined:authorizeArchive(reply.memoryArchive)
+        const currentArchive = pure?undefined:authorizeArchive(reply.memoryArchive)
         const excludedForMemory=new Set(getSession(sessionId)?.contextExcluded??[])
-        const liveRounds=getContextRounds(history).filter(([u])=>!excludedForMemory.has(u.id)&&(u.content||u.files.some(f=>f.serverId||f.unsupported)))
-        // A continuation must keep its original input. Only de-duplicate new turns.
-        if(!pure&&!prepared.prefix&&preference.reuseArchive!==false) {
-          const historical=liveRounds.map(([,a])=>authorizeArchive(a.memoryArchive))
-          const reused=reuseHistoricalArchive(currentArchive,historical,preference.pinned)
-          currentArchive=reused.snapshot
-          if(reused.reused.length)notes=[...new Set([...notes,`复用已在历史中的 ${reused.reused.length} 条记忆，不重复追加`])]
-        }
+        if(JSON.stringify(memoryPreference(memoryData,sessionId))!==JSON.stringify(preference))throw Error('记忆设置已变化，请重试')
         const fixed=pure?[]:fixedSnapshotEntries(memoryData,sessionId)
-        const appendFixed=!pure&&preference.cachePolicy!=='legacy'
-        const authorizeFixed=fixedSnapshotAuthorizer(fixed)
-        const fixedDelta=appendFixed?(prepared.prefix?authorizeFixed(prepared.prefix.memoryFixed):newFixedSnapshot(fixed,liveRounds.map(([,a])=>authorizeFixed(a.memoryFixed)))):undefined
-        const fixedPersona=pure||appendFixed?[]:fixedPersonaEntries(memoryData,sessionId)
-        const fixedText=pure?'':appendFixed?(memoryData.enabled&&preference.injection==='standard'?STABLE_MEMORY_RULE:''):memoryLibraryStaticSystem(memoryData, sessionId)
-        if(!pure&&memoryData.enabled&&!currentArchive?.entries.length)notes=[...new Set([...notes,'本轮无新历史档案或人格原文；可能已在历史中'])]
-        if(appendFixed)notes=[...new Set([...notes,`追加式固定记忆：本轮新增 ${fixedDelta?.length??0} 条，其余已在有效历史中`])]
-        const reusedTrace=pure?[]:[...new Map(liveRounds.flatMap(([,a])=>[...(appendFixed?authorizeFixed(a.memoryFixed):[]),...(authorizeArchive(a.memoryArchive)?.entries??[])]).map(e=>[e.id,{id:e.id,text:e.text.slice(0,180),tier:e.tier??'archive',scope:e.scope}])).values()]
-        reply = { ...reply, memoryArchive: currentArchive, memoryFixed:fixedDelta, compactionRecall: currentRecall,
-          memoryTrace:{injection:preference.injection,retrieval:preference.retrieval,fixed:appendFixed?(fixedDelta??[]):fixed,notes,calls,summaryChars:compactionText.length,reused:reusedTrace,selection:selectionStatus} }
+        const fixedText=fixedSnapshotText(fixed)
+        if(!pure&&!currentArchive?.entries.length)notes=[...new Set([...notes,'本轮未携带动态记忆'])]
+        reply = { ...reply, memoryArchive: currentArchive, memoryFixed:fixed, compactionRecall: currentRecall,
+          memoryTrace:{injection:preference.injection,retrieval:preference.retrieval,fixed,notes,calls,summaryChars:compactionText.length,reused:[],selection:selectionStatus} }
         updateReply(sessionId, reply)
         persist(sessionId)
         const built = buildAccountedRequest(
@@ -1805,8 +1879,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           initial.thinking ?? false,
           latestReminder,
           getSession(sessionId),preference.injection,fixedText,compactionText,
-          {opening:fixedPersonaText(fixedPersona),compression:compressedSourceStats(prepared.history,compressedIds,excludedForMemory),previousRecall:historical=>compactionRecallText(authorizeRecall(historical.compactionRecall)),currentRecall:compactionRecallText(currentRecall),previous: historical => [appendFixed?fixedSnapshotText(authorizeFixed(historical.memoryFixed)):'',archiveSnapshotText(authorizeArchive(historical.memoryArchive)),compactionRecallText(authorizeRecall(historical.compactionRecall))].filter(Boolean).join('\n\n'),
-            current: [appendFixed?fixedSnapshotText(fixedDelta):'',archiveSnapshotText(currentArchive),compactionRecallText(currentRecall)].filter(Boolean).join('\n\n') }
+          {toolHistory:preference.toolHistory!==false&&!preference.privateMode,compression:compressedSourceStats(prepared.history,compressedIds,excludedForMemory),previous:()=>'',currentRecall:compactionRecallText(currentRecall),
+            current:[archiveSnapshotText(currentArchive),compactionRecallText(currentRecall)].filter(Boolean).join('\n\n') }
         )
         sentMessages = built.messages
         const requestBody:CreateMessageRequest = {
@@ -1822,6 +1896,9 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         const evidence=windowEvidence(requestBody,measureRequest(requestBody,built.parts),requestFiles(prepared.history,prepared.question),windowProfile)
         const finalWindow=assessWindow(evidence,useCacheDiagnostics.getState().records,sessionId)
         if(finalWindow.blocked)throw new Error(`预计输入风险 ${finalWindow.high.toLocaleString()} tokens，预留输出后可能超窗。原文未删除或擅自排除。请查看上下文详细预算；可整理长事件或明确调整发送范围，再重试。${finalWindow.unknown?' 文档或网页内容存在不可见开销，估算不是硬上限。':''}`)
+        const tools=built.messages.flatMap(m=>m.role==='assistant'&&Array.isArray(m.content)?m.content.flatMap(b=>b.type==='server_tool_use'?[b.name]:[]):[])
+        reply={...reply,requestPreview:{question:prepared.question.content,summary:compactionText,tools,estimate:finalWindow.high,selected:selectedIds}}
+        updateReply(sessionId,reply)
         const events=streamMessage(useSettings.getState().apiKey??'',requestBody,
           controller.signal,
           { kind: 'chat', scope: sessionId, label: '普通聊天', replyId:reply.id, budgetParts:built.parts,windowEvidence:evidence }
@@ -1936,6 +2013,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       const session = getSession(sessionId)
       if (session && reply.stopReason !== 'refusal') {
         try {consumeMemoryPins(sessionId,reply.memoryArchive?.entries.filter(e=>e.reason==='手动指定').map(e=>e.id)??[])}catch{/* 本地设置保存失败不影响已完成回答 */}
+        if(reply.memoryTrace?.injection!=='pure')void yesterdayDiary(session,useSettings.getState().apiKey??'').catch(()=>console.warn('日记草稿生成失败'))
         if(reply.memoryTrace?.injection!=='pure') void noteMemoryReply(session, reply.id, useSettings.getState().apiKey ?? '').catch(error => console.warn('自动整理记忆未完成', error))
       }
     }

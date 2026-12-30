@@ -23,7 +23,7 @@ import type {
   UserMessage,
 } from "../../services/chat/types.js";
 import { validCompaction, validManualCompaction, withoutCompacted } from "../../services/chat/compaction.js";
-import { useSettings } from "../../services/settings.js";
+
 import { Button } from "../base/Button.js";
 import styles from "./ContextPanel.module.css";
 import { useEdgeSwipeBack } from "../historySearch/useEdgeSwipeBack.js";
@@ -121,7 +121,7 @@ export const ContextPanel = ({
   );
   const busy = useChatStore(state => Boolean(state.streaming[session.id]));
   const protectedIds = useMemo(()=>new Set(session.compactionProtectedIds ?? []),[session.compactionProtectedIds]);
-  const autoCompact = useSettings((state) => state.autoCompact);
+  const autoCompact=useMemoryLibrary(data=>memoryPreference(data,session.id).readSummary!==false);
   const pure=useMemoryLibrary(data=>memoryPreference(data,session.id).injection==='pure');
   const compaction = useMemo(
     () =>
@@ -135,7 +135,7 @@ export const ContextPanel = ({
     [compaction],
   );
   // 输入框里的文字：允许暂时为空，失焦后回到实际值
-  const manual = useMemo(()=>pure?undefined:validManualCompaction(session,withoutCompacted(getVisibleMessages(session),compaction)),[session,compaction,pure]);
+  const manual = useMemo(()=>pure||!autoCompact?undefined:validManualCompaction(session,withoutCompacted(getVisibleMessages(session),compaction)),[session,compaction,pure,autoCompact]);
   const [showHelp, setShowHelp] = useState(false);
   /** 打开自动压缩前先确认：它是全局设置，对所有对话生效 */
 

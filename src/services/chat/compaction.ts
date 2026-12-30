@@ -49,6 +49,10 @@ export const canCompactRound = ([user, reply]: Round, session?: Session) =>
   reply.status === 'done' && reply.stopReason !== 'refusal' && reply.stopReason !== 'max_tokens' &&
   reply.blocks.every(block => block.type === 'text' || block.type === 'thinking')
 
+// Inter extracts only visible text, never tool payloads or reasoning.
+export const canInterRound=([u,a]:Round,s?:Session)=>!s?.compactionProtectedIds?.includes(u.id)&&!u.files.length&&
+  a.status==='done'&&(!a.stopReason||a.stopReason==='end_turn')&&!a.blocks.some(b=>b.type==='text'&&b.isTemplate)&&!!getReplyText(a)
+
 const markCache = new WeakMap<AssistantMessage,{user:UserMessage;mark:string}>()
 /** 本地内容校验（不是加密）：检测同 ID 的续写/编辑。 */
 export const compactionSourceMark = ([user,reply]: Round) => {
@@ -69,9 +73,9 @@ export const validateCompaction = (compaction: Compaction | undefined, history: 
   if (!compaction?.blocks?.length || compaction.fallback) return undefined
   const excluded = new Set(session?.contextExcluded ?? [])
   const rounds = new Map(getContextRounds(history).map(round => [round[0].id, round]))
-  const valid = compaction.blocks.filter(b => b.text.trim() && b.msgIds.length && b.msgIds.length === b.replyIds.length && b.sourceMarks?.length === b.msgIds.length && b.msgIds.every((id,i) => {
+  const valid = compaction.blocks.filter(b => (b.text.trim() || b.inter===true) && b.msgIds.length && b.msgIds.length === b.replyIds.length && b.sourceMarks?.length === b.msgIds.length && b.msgIds.every((id,i) => {
     const round = rounds.get(id)
-    return !!round && round[1].id === b.replyIds[i] && compactionSourceMark(round)===b.sourceMarks[i] && !excluded.has(id) && canCompactRound(round,session)
+    return !!round && round[1].id === b.replyIds[i] && compactionSourceMark(round)===b.sourceMarks[i] && !excluded.has(id) && (b.inter?canInterRound(round,session):canCompactRound(round,session))
   }))
   return valid.length === compaction.blocks.length ? compaction : fromBlocks(valid)
 }
@@ -113,8 +117,8 @@ export const withoutCompacted = (history: Message[], compaction: Compaction | un
 }
 
 export const compactionSystem = (compaction: Compaction | undefined) =>
-  compaction
-    ? `【更早的对话（已整理为摘要，原文不再逐条提供）】\n${compaction.text}`
+  compaction?.text.trim()
+    ? `【早期对话事件记录】\n${compaction.text}`
     : ''
 
 /**
