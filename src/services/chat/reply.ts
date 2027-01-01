@@ -344,7 +344,9 @@ export const toRequestMessages = (
     }
     appendReminder(reply.latestReminder)
     const assistant=toAssistantParam(reply)
-    if(!prefix&&reply.status==='done'&&reply.stopReason!=='max_tokens'&&reply.stopReason!=='tool_use'&&reply!==source&&Array.isArray(assistant.content)){
+    // history 不包含本轮续写。即使历史回复被中断，关闭历史工具资料也必须生效。
+    const completed = reply.status === 'done' && reply.stopReason !== 'max_tokens' && reply.stopReason !== 'tool_use'
+    if ((memory?.toolHistory === false || (completed && reply !== source)) && Array.isArray(assistant.content)) {
       assistant.content=assistant.content.filter(b=>b.type==='text')
     }
     messages.push(toUserParam(user),assistant)
